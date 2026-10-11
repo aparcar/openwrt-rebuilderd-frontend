@@ -109,6 +109,8 @@ let viewReady = false;          // whether the current tab's data is in and draw
 const trendStats = new Map();   // stats file -> promise of its contents, fetched once
 let search = '';
 let sort = SORTS[0].id;
+// Which verdicts the tree shows; all of them until the reader says otherwise.
+let shownStatuses = new Set(STATUS_ORDER);
 
 // Identity of an image across versions: everything but the version.
 function imageKey(p) {
@@ -165,6 +167,13 @@ function matches(pkg) {
   return [pkg.name, pkg.version, pkg.component, pkg.architecture]
     .some((f) => f && f.toLowerCase().includes(q));
 }
+
+// What the tree shows: the search and the status filter together.
+function visible(pkg) {
+  return shownStatuses.has(statusOf(pkg)) && matches(pkg);
+}
+
+const filtering = () => shownStatuses.size !== STATUS_ORDER.length;
 
 // ---- data ----
 async function fetchPaged(path, extra = {}) {
@@ -661,7 +670,7 @@ function renderStatusGroups(pkgs) {
     if (!list.length) continue;
     const cls = STATUS_LABEL[status];
     const attrs = { class: `status-group ${cls}` };
-    if (search || status === 'BAD') attrs.open = '';
+    if (search || filtering() || status === 'BAD') attrs.open = '';
     out.push(el('details', attrs, [
       el('summary', { class: `status-group-title ${cls}`, text: `${cls} (${list.length})` }),
       el('ul', { class: 'pkg-list' }, list.map(renderPkg)),
@@ -697,11 +706,13 @@ function renderEager() {
   const count = document.getElementById('search-count');
   content.innerHTML = '';
 
-  const shown = allPkgs.filter(matches);
-  count.textContent = search ? `${shown.length} of ${allPkgs.length}` : `${allPkgs.length} results`;
+  const shown = allPkgs.filter(visible);
+  count.textContent = search || filtering()
+    ? `${shown.length} of ${allPkgs.length}` : `${allPkgs.length} results`;
 
   if (!shown.length) {
-    content.appendChild(el('p', { class: 'loading', text: search ? `No matches for "${search}".` : 'No results yet.' }));
+    const why = search ? `No matches for "${search}".` : 'Nothing with the selected statuses.';
+    content.appendChild(el('p', { class: 'loading', text: allPkgs.length ? why : 'No results yet.' }));
     return;
   }
 
@@ -711,7 +722,7 @@ function renderEager() {
     for (const [target, targetPkgs] of sortGroups(groupBy(relPkgs, (p) => p.architecture || '(none)'))) {
       const c = tally(targetPkgs);
       const sub = el('details', { class: 'subgroup' });
-      if (search || c.BAD) sub.setAttribute('open', '');
+      if (search || filtering() || c.BAD) sub.setAttribute('open', '');
       sub.appendChild(el('summary', { class: 'subgroup-title' }, [
         el('span', { class: 'subgroup-name', text: target }),
         countBar(c, 'subgroup-counts'),
@@ -725,23 +736,23 @@ function renderEager() {
 }
 
 // Targets come from their jobs, and each one's rows only once it is opened.
-// A search can only look inside targets already loaded, so an unloaded target
-// stays listed while its own name matches, and the count says how many were
-// searched.
+// Search and the status filter can only look inside targets already loaded, so
+// an unloaded target stays listed either way — its rows might match once they
+// are in — and the count says how many were actually searched.
 function lazyListed(view) {
   const q = search.toLowerCase();
   return (sources || []).filter((job) => {
-    if (!search || job.name.toLowerCase().includes(q)) return true;
     const rows = loadedTargets.get(targetKey(view, job));
-    return rows && rows.some(matches);
+    if (rows) return rows.some(visible);
+    return !search || job.name.toLowerCase().includes(q);
   });
 }
 
 function renderLazyCount(view) {
   const jobs = sources || [];
   const loaded = jobs.filter((job) => loadedTargets.has(targetKey(view, job))).length;
-  document.getElementById('search-count').textContent = search
-    ? `${lazyListed(view).length} of ${jobs.length} targets (${loaded} loaded and searched)`
+  document.getElementById('search-count').textContent = search || filtering()
+    ? `${lazyListed(view).length} of ${jobs.length} targets (${loaded} loaded and filtered)`
     : `${jobs.length} targets`;
 }
 
@@ -753,7 +764,8 @@ function renderLazy() {
   renderLazyCount(view);
 
   if (!listed.length) {
-    content.appendChild(el('p', { class: 'loading', text: search ? `No matches for "${search}".` : 'No targets yet.' }));
+    const why = search ? `No matches for "${search}".` : 'Nothing with the selected statuses.';
+    content.appendChild(el('p', { class: 'loading', text: (sources || []).length ? why : 'No targets yet.' }));
     return;
   }
 
@@ -774,10 +786,11 @@ function renderLazy() {
 // and swaps in the loaded version, left open.
 function renderLazyTarget(view, job) {
   const rows = loadedTargets.get(targetKey(view, job));
+  const shown = rows && rows.filter(visible);
   const sub = el('details', { class: 'subgroup' });
   const st = statusOf(job);
   const summary = rows
-    ? countBar(tally(rows), 'subgroup-counts')
+    ? countBar(tally(shown), 'subgroup-counts')
     : el('div', { class: 'subgroup-counts' }, [
       el('span', { class: `count ${STATUS_LABEL[st]}`, text: `build ${st === 'UNKWN' ? 'pending' : STATUS_LABEL[st]}` }),
       el('span', { class: 'count', text: 'open to load' }),
@@ -785,8 +798,7 @@ function renderLazyTarget(view, job) {
   sub.appendChild(el('summary', { class: 'subgroup-title' }, [el('span', { class: 'subgroup-name', text: job.name }), summary]));
 
   if (rows) {
-    const shown = rows.filter(matches);
-    if (search && shown.length) sub.setAttribute('open', '');
+    if ((search || filtering()) && shown.length) sub.setAttribute('open', '');
     sub.appendChild(renderTargetBody(job.name, job.release, shown));
     return sub;
   }
@@ -820,6 +832,12 @@ function readState() {
   currentView = VIEWS.some((v) => v.id === view) ? view : VIEWS[0].id;
   const s = params.get('sort');
   if (SORTS.some((o) => o.id === s)) sort = s;
+  // ?status=bad,fail — unknown names are ignored, and an empty result falls
+  // back to showing everything rather than an empty page.
+  const wanted = (params.get('status') || '').split(',')
+    .map((name) => STATUS_ORDER.find((st) => STATUS_LABEL[st] === name.trim()))
+    .filter(Boolean);
+  shownStatuses = new Set(wanted.length ? wanted : STATUS_ORDER);
   search = (params.get('q') || '').trim();
 }
 
@@ -829,6 +847,7 @@ function writeState({ push = false } = {}) {
   const params = new URLSearchParams();
   if (currentView !== VIEWS[0].id) params.set('view', currentView);
   if (sort !== SORTS[0].id) params.set('sort', sort);
+  if (filtering()) params.set('status', STATUS_ORDER.filter((s) => shownStatuses.has(s)).map((s) => STATUS_LABEL[s]).join(','));
   if (search) params.set('q', search);
   const qs = params.toString();
   const url = qs ? `${location.pathname}?${qs}` : location.pathname;
@@ -843,6 +862,7 @@ function onPopState() {
   if (input) input.value = search;
   renderViewButtons();
   renderSortButtons();
+  renderStatusButtons();
   if (currentView !== prev) showView();
   else if (viewReady) render();
 }
@@ -863,6 +883,35 @@ function renderViewButtons() {
       writeState({ push: true });
       renderViewButtons();
       showView();
+    });
+    group.appendChild(btn);
+  }
+}
+
+// One latching toggle per verdict, all on by default. Turning the last one off
+// would leave an empty page with no way back other than another click, so the
+// last one on refuses to turn off.
+function renderStatusButtons() {
+  const group = document.getElementById('status-buttons');
+  if (!group) return;
+  group.innerHTML = '';
+  for (const status of STATUS_ORDER) {
+    const cls = STATUS_LABEL[status];
+    const on = shownStatuses.has(status);
+    const only = on && shownStatuses.size === 1;
+    const btn = el('button', {
+      class: `status-btn${on ? ' active' : ''}`,
+      type: 'button',
+      'aria-pressed': on ? 'true' : 'false',
+      title: only ? `showing ${cls} only` : `${on ? 'hide' : 'show'} ${cls}`,
+    }, [el('span', { class: `dot ${cls}` }), cls]);
+    btn.addEventListener('click', () => {
+      if (on && only) return;
+      if (on) shownStatuses.delete(status);
+      else shownStatuses.add(status);
+      writeState();
+      renderStatusButtons();
+      if (viewReady) render();
     });
     group.appendChild(btn);
   }
@@ -940,6 +989,7 @@ function main() {
   readState();
   renderViewButtons();
   renderSortButtons();
+  renderStatusButtons();
   const input = document.getElementById('search');
   if (input) {
     input.value = search;

@@ -156,6 +156,40 @@ h1 em { color: #ffe680; font-style: italic; }
   color: #e6eef2;
 }
 
+/* ---- status filter: one latching toggle per verdict ---- */
+.status-buttons { display: inline-flex; }
+.status-buttons::before {
+  content: 'show';
+  align-self: center;
+  margin-right: 0.1rem;
+  font-size: 0.8rem;
+  color: #e6eef2;
+}
+.status-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  font-family: Verdana, Arial, sans-serif;
+  font-size: 0.95rem;
+  padding: 0.35rem 0.6rem;
+  border: 2px outset #cdd8df;
+  background: #e8f2f8;
+  color: var(--slate-dark);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.status-btn + .status-btn { border-left-width: 1px; }
+.status-btn:hover { background: #d8eaf4; }
+/* pressed = shown. The dot carries the colour; off also greys the label, so the
+   state never rests on colour alone. */
+.status-btn.active {
+  border-style: inset;
+  background: var(--slate-dark);
+  color: #ffffff;
+}
+.status-btn:not(.active) { color: var(--muted); text-decoration: line-through; }
+.status-btn:not(.active) .dot { opacity: 0.35; }
+
 .search-count { color: #e6eef2; font-size: 0.85rem; white-space: nowrap; }
 
 /* ---- content ---- */

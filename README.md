@@ -16,17 +16,24 @@ Each shows:
 - **Results tree**: release → target → status (bad, fail, unknown, good), one
   row per artifact with its latest verdict and links to the build log,
   diffoscope output and in-toto attestation. Sortable by name or last result,
-  searchable, and a local rebuild command per target.
+  searchable, filterable by status, and a local rebuild command per target.
 - **Results over time**: a daily stacked chart of good/bad/fail/unknown counts,
   drawn from the files `collect_stats.py` writes.
 
-The tab, sort and search live in the query string, so any view can be
-bookmarked.
+The tab, sort, search and status filter live in the query string, so any view
+can be bookmarked — `?view=kmods&status=bad,fail` is the failures of the kmods
+tab.
+
+The **show** toggles pick which verdicts the tree lists; all four start on, and
+the last one on can't be switched off. They only filter what is displayed: the
+overview boxes and the charts always cover everything in the tab. A target
+whose rows are all filtered away drops out of the tree.
 
 Kmods are ~93% of all artifacts, so that tab works differently. It lists the
 targets with their build status, loads a target's kmods only when you open it,
-and its overview counts target builds instead of kmods. Search there covers
-target names and the targets already opened.
+and its overview counts target builds instead of kmods. Search and the status
+filter there cover target names and the targets already opened; an unopened
+target stays listed either way, since its rows might match once loaded.
 
 ## Files
 
