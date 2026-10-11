@@ -343,6 +343,9 @@ main { max-width: 1100px; margin: 1.25rem auto; padding: 0 1.5rem 3rem; }
 .subgroup[open] > .subgroup-title::before { content: '▾'; }
 .subgroup-title:hover .subgroup-name { text-decoration: underline; }
 .subgroup-name { font-weight: bold; color: var(--slate-dark); }
+/* when rebuilderd last rebuilt the target; empty until its build is fetched */
+.rebuilt { font-size: 0.75rem; color: var(--muted); font-family: "Courier New", monospace; }
+.rebuilt:empty { display: none; }
 .subgroup-counts { font-size: 0.8rem; color: var(--muted); }
 .subgroup-counts .count { font-weight: bold; margin-right: 0.6rem; }
 

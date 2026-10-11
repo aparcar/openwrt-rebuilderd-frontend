@@ -103,6 +103,8 @@ const viewRows = new Map();     // eager tab id -> promise of its rows
 let sourcesLoad = null;         // promise of the jobs, shared by lazy tabs
 const targetRows = new Map();   // lazy key -> promise of one target's rows
 const loadedTargets = new Map(); // lazy key -> one target's rows, once they are in
+const buildsById = new Map();   // build id -> its record (started_at, built_at), once fetched
+let rebuiltSlots = [];          // [span, build id] drawn before that build was fetched
 let dashboard = null;           // queue stats
 let dashboardLoad = null;       // promise of the dashboard, fetched once
 let viewReady = false;          // whether the current tab's data is in and drawn
@@ -176,9 +178,12 @@ function visible(pkg) {
 const filtering = () => shownStatuses.size !== STATUS_ORDER.length;
 
 // ---- data ----
-async function fetchPaged(path, extra = {}) {
+// `from` starts the cursor partway: only records with a higher id come back.
+// `total` still counts all of them, so such a fetch ends on an empty page
+// rather than on the count — one extra, empty request.
+async function fetchPaged(path, extra = {}, from = null) {
   const records = [];
-  let after = null;
+  let after = from;
   for (;;) {
     const params = new URLSearchParams({
       distribution: DISTRIBUTION,
@@ -253,6 +258,52 @@ function loadTarget(view, job) {
     return rows;
   });
 }
+
+// ---- rebuild dates ----
+// When rebuilderd last rebuilt a target is on its build record, not on the
+// artifacts or the job, which only carry its build_id; one build covers the
+// whole target. /api/v1/builds holds every rebuild ever made, so rather than
+// list it all, the cursor starts just below the oldest build still wanted:
+// everything from there up is recent, roughly one build per target since.
+// Targets are drawn first and get their date when this lands, so a slow
+// daemon never holds up the tree.
+async function loadBuilds(ids) {
+  const wanted = [...new Set(ids)].filter((id) => id != null && !buildsById.has(id));
+  if (!wanted.length) return;
+  const builds = await fetchPaged('/api/v1/builds', {}, Math.min(...wanted) - 1);
+  for (const b of builds) buildsById.set(b.id, b);
+  rebuiltSlots = rebuiltSlots.filter(([span, id]) => !fillRebuilt(span, id));
+}
+
+// "2026-10-09T10:03:10.937486194" -> "2026-10-09 10:03". Sliced, not parsed:
+// the daemon sends no timezone, so a Date would reinterpret it as local time.
+const buildTime = (t) => t.slice(0, 16).replace('T', ' ');
+
+// Fills a target's "rebuilt …" label from its build, if that is in yet.
+function fillRebuilt(span, id) {
+  const b = buildsById.get(id);
+  if (!b) return false;
+  if (b.built_at) {
+    span.textContent = `rebuilt ${buildTime(b.built_at)}`;
+    span.setAttribute('title', `rebuild ${b.id}: started ${buildTime(b.started_at || b.built_at)}, finished ${buildTime(b.built_at)}`);
+  } else if (b.started_at) {
+    span.textContent = `rebuilding since ${buildTime(b.started_at)}`;
+    span.setAttribute('title', `rebuild ${b.id}`);
+  }
+  return true;
+}
+
+// The label in a target's header; empty until its build is fetched.
+function rebuiltLabel(id) {
+  if (id == null) return null;
+  const span = el('span', { class: 'rebuilt' });
+  if (!fillRebuilt(span, id)) rebuiltSlots.push([span, id]);
+  return span;
+}
+
+// All of a target's artifacts share one build; the newest id wins should a
+// target ever straddle two.
+const targetBuild = (pkgs) => pkgs.reduce((max, p) => (p.build_id != null && (max == null || p.build_id > max) ? p.build_id : max), null);
 
 // Share of rebuilt images that reproduced. Not-yet-built ones are excluded
 // rather than counted against the rate — they say nothing either way. Null when
@@ -697,6 +748,7 @@ function renderTargetBody(target, release, pkgs) {
 }
 
 function render() {
+  rebuiltSlots = []; // the tree they were in is about to be replaced
   if (viewConf().lazy) renderLazy();
   else renderEager();
 }
@@ -725,6 +777,7 @@ function renderEager() {
       if (search || filtering() || c.BAD) sub.setAttribute('open', '');
       sub.appendChild(el('summary', { class: 'subgroup-title' }, [
         el('span', { class: 'subgroup-name', text: target }),
+        rebuiltLabel(targetBuild(targetPkgs)),
         countBar(c, 'subgroup-counts'),
       ]));
       sub.appendChild(renderTargetBody(target, release, targetPkgs));
@@ -795,7 +848,9 @@ function renderLazyTarget(view, job) {
       el('span', { class: `count ${STATUS_LABEL[st]}`, text: `build ${st === 'UNKWN' ? 'pending' : STATUS_LABEL[st]}` }),
       el('span', { class: 'count', text: 'open to load' }),
     ]);
-  sub.appendChild(el('summary', { class: 'subgroup-title' }, [el('span', { class: 'subgroup-name', text: job.name }), summary]));
+  sub.appendChild(el('summary', { class: 'subgroup-title' }, [
+    el('span', { class: 'subgroup-name', text: job.name }), rebuiltLabel(job.build_id), summary,
+  ]));
 
   if (rows) {
     if ((search || filtering()) && shown.length) sub.setAttribute('open', '');
@@ -968,6 +1023,10 @@ function showView() {
     viewReady = true;
     renderOverview();
     render();
+    // After drawing, not before: the dates fill in when they arrive. Not
+    // fatal either, a target just goes without its date.
+    loadBuilds((conf.lazy ? sources : allPkgs).map((r) => r.build_id))
+      .catch((err) => console.error(err));
   }).catch((err) => {
     console.error(err);
     if (view !== currentView) return;

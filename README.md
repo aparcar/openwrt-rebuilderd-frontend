@@ -15,8 +15,11 @@ Each shows:
 - **Overview**: reproducibility of the tab's artifacts and the build queue.
 - **Results tree**: release → target → status (bad, fail, unknown, good), one
   row per artifact with its latest verdict and links to the build log,
-  diffoscope output and in-toto attestation. Sortable by name or last result,
-  searchable, filterable by status, and a local rebuild command per target.
+  diffoscope output and in-toto attestation. Each target shows when rebuilderd
+  last rebuilt it ("rebuilt 2026-10-09 10:03"; hover for start and finish).
+  That is the rebuild's date, not when the upstream buildbots built it. Sortable
+  by name or last result, searchable, filterable by status, and a local rebuild
+  command per target.
 - **Results over time**: a daily stacked chart of good/bad/fail/unknown counts,
   drawn from the files `collect_stats.py` writes.
 
@@ -127,6 +130,7 @@ Everything is under `/api/v1` on the rebuilderd daemon. Responses are
 | `GET /packages/source?distribution=openwrt&seen_only=true` | the target list and each target's build status (Kmods tab) |
 | `GET /packages/binary?distribution=openwrt&component=<kind>&seen_only=true` | a tab's artifacts across all targets (Firmware images, Packages) |
 | `GET /packages/binary?…&component=kmods&release=<r>&architecture=<target>` | one target's artifacts, when it is opened (Kmods tab) |
+| `GET /builds?distribution=openwrt&after=<oldest wanted build id − 1>` | each target's rebuild date, once per page load |
 | `GET /builds/<id>/log` | the per-row build log link |
 | `GET /builds/<id>/artifacts/<artifact_id>/diffoscope` | the per-row diff link, when `diffoscope_log_id` is set |
 | `GET /builds/<id>/artifacts/<artifact_id>/attestation` | the per-row attestation link, when `attestation_log_id` is set |
@@ -158,9 +162,15 @@ fall out of the rows it already fetches.
   `seen_only` rows, so each artifact appears once, at its published version.
   The flag is only as good as the last sync. Unseen rows simply don't appear, so
   if artifacts you expect are missing, check that first.
-- **Latest result only.** The page doesn't fetch `/api/v1/builds`. On a large
-  database that endpoint returns every rebuild ever recorded, tens of MB, so
-  older runs are left to the API.
+- **Latest result only.** There's no rebuild history: `/api/v1/builds` holds
+  every rebuild ever recorded, which on a large database is tens of MB. The page
+  only reads the tail of it for the rebuild dates. Artifacts and jobs carry just
+  a `build_id`, and the date is on the build record (`started_at`, `built_at`),
+  so the page asks for builds from just below the oldest one it needs (the
+  `after` cursor). That's roughly one build per target since then, not the
+  whole history. The dates fill in after the tree is drawn, so a slow daemon
+  doesn't hold up the page. The daemon sends these times without a timezone,
+  and the page shows them as sent.
 - **Status.** Where a row has no artifact status of its own, a rebuild that ran
   counts as *fail* and one that hasn't run yet as *unknown*. The page and the
   collector apply the same rule, so the chart and the tree agree.
