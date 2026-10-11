@@ -305,23 +305,30 @@ function rebuiltLabel(id) {
 // target ever straddle two.
 const targetBuild = (pkgs) => pkgs.reduce((max, p) => (p.build_id != null && (max == null || p.build_id > max) ? p.build_id : max), null);
 
-// Share of rebuilt images that reproduced. Not-yet-built ones are excluded
-// rather than counted against the rate — they say nothing either way. Null when
-// nothing has been rebuilt yet.
-function reproRate(c) {
+// Share of rebuilt artifacts that reproduced, as "99.9%". Not-yet-built ones
+// are excluded rather than counted against the rate — they say nothing either
+// way. Null when nothing has been rebuilt yet.
+//
+// Rounded down, never to nearest: 9,998 good of 10,000 is 99.9%, not 100.0%,
+// so 100.0% only ever means every rebuilt artifact reproduced. Computed in
+// whole tenths of a percent from the counts, so float error can't knock an
+// exact value down a step (573 of 1,000 is 57.3%, not 57.2%).
+function formatRate(c) {
   const rebuilt = c.GOOD + c.BAD + c.FAIL;
-  return rebuilt ? (c.GOOD / rebuilt) * 100 : null;
+  if (!rebuilt) return null;
+  const tenths = Math.floor((c.GOOD * 1000) / rebuilt);
+  return `${Math.floor(tenths / 10)}.${tenths % 10}%`;
 }
 
 // ---- render ----
 function countBar(c, cls) {
-  const rate = reproRate(c);
+  const rate = formatRate(c);
   return el('div', { class: cls }, [
     el('span', { class: 'count good', text: `${c.GOOD} good` }),
     el('span', { class: 'count bad', text: `${c.BAD} bad` }),
     el('span', { class: 'count fail', text: `${c.FAIL} fail` }),
     el('span', { class: 'count unknown', text: `${c.UNKWN} unknown` }),
-    rate == null ? null : el('span', { class: 'count repro', text: `${rate.toFixed(1)}%` }),
+    rate == null ? null : el('span', { class: 'count repro', text: rate }),
   ]);
 }
 
@@ -344,10 +351,9 @@ function renderOverview() {
   } else {
     const c = tally(allPkgs);
     const total = c.GOOD + c.BAD + c.FAIL + c.UNKWN;
-    const rate = reproRate(c);
     first = {
       name: 'Reproducibility',
-      big: rate == null ? '–' : `${rate.toFixed(1)}%`,
+      big: formatRate(c) || '–',
       sub: `${c.GOOD} good · ${c.BAD} bad · ${c.FAIL} fail · ${c.UNKWN} unknown (${total})`,
     };
   }
@@ -432,12 +438,12 @@ function loadTrendStats(file) {
   return trendStats.get(file);
 }
 
-// Collector entries use lowercase keys; reproRate wants the status names.
+// Collector entries use lowercase keys; formatRate wants the status names.
 function trendPoint(e) {
   const c = { GOOD: e.good || 0, BAD: e.bad || 0, FAIL: e.fail || 0, UNKWN: e.unknown || 0 };
   return {
     date: e.date, counts: c, total: c.GOOD + c.BAD + c.FAIL + c.UNKWN,
-    rate: reproRate(c), t: Date.parse(`${e.date}T00:00:00Z`),
+    rate: formatRate(c), t: Date.parse(`${e.date}T00:00:00Z`),
   };
 }
 
@@ -471,7 +477,7 @@ function renderTrendTooltip(tip, p) {
     ]));
   }
   if (p.rate != null) tip.appendChild(el('div', { class: 'trend-tip-rate' }, [
-    el('strong', { text: `${p.rate.toFixed(1)}%` }), ' of rebuilt reproducible',
+    el('strong', { text: p.rate }), ' of rebuilt reproducible',
   ]));
 }
 
@@ -601,7 +607,7 @@ function renderTrendTable(points) {
     el('td', { text: p.date }),
     el('td', { text: fmtCount(p.total) }),
     ...TREND_STACK.map((s) => el('td', { text: fmtCount(p.counts[s]) })),
-    el('td', { text: p.rate == null ? '–' : `${p.rate.toFixed(1)}%` }),
+    el('td', { text: p.rate == null ? '–' : p.rate }),
   ]));
   return el('details', { class: 'trend-table' }, [
     el('summary', { text: 'Show as table' }),
