@@ -73,6 +73,9 @@ h1 {
 h1 em { color: #ffe680; font-style: italic; }
 
 .subtitle { margin: 0.35rem 0 0; color: #e6eef2; font-size: 0.95rem; }
+.generated { margin: 0.25rem 0 0; color: #cdeeff; font-size: 0.8rem; }
+.generated:empty { display: none; }
+.generated.stale { color: #ffe680; font-weight: bold; }
 
 /* ---- overview stat boxes (beveled, light on the slate header) ---- */
 .overview {

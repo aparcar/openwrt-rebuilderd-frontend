@@ -9,39 +9,40 @@
 // firmware, packages or kmods. The page has a tab per kind and shows it as
 // release -> target -> status, with the latest verdict of each artifact.
 //
+// The page never queries the daemon for its data: visitors' queries were what
+// overloaded it. snapshot.py fetches everything once an hour and writes it out
+// as static files under data/, which this reads; the header says when the
+// snapshot was taken. Only the per-row log/diff/attestation links still go to
+// the daemon, one request per click.
+//
 // Volume decides how each tab loads. Firmware images and packages number a few
-// dozen per target and load for every target at once, filtered server-side by
-// component. Kmods are ~93% of everything (~110k rows for SNAPSHOT), so that
-// tab lists the targets from their jobs and loads one target's kmods only when
-// it is opened.
+// dozen per target and come in one file each, for every target at once. Kmods
+// are ~93% of everything (~110k rows for SNAPSHOT), so they are a file per
+// target: that tab lists the targets from their jobs and loads one target's
+// kmods only when it is opened.
 //
-// Rows are the latest verdict only — no rebuild history. The
-// history used to come from an unfiltered /api/v1/builds, which is every
-// history used to come from an unfiltered /api/v1/builds, which is every
-// rebuild ever recorded: on a 20GB database that is a multi-hundred-megabyte
-// response the page then folded back down to a handful of rows per package.
-// Whoever wants the older runs can ask the daemon for them directly.
+// Rows are the latest verdict only — no rebuild history. The history would
+// have to come from /api/v1/builds, which is every rebuild ever recorded.
 //
-// The daemon does the filtering, via `seen_only`: asking it for every version
-// and reducing here would pull superseded rows as well. The flag is only as
-// good as the last sync, though: anything unseen is simply absent from the
-// page rather than flagged. If artifacts you expect are missing, that is the
-// first thing to check.
+// The snapshot holds `seen_only` rows. The flag is only as good as the
+// daemon's last sync, though: anything unseen is simply absent from the page
+// rather than flagged. If artifacts you expect are missing, that is the first
+// thing to check.
 
+// Where the build log / diffoscope / attestation links point.
 const API_BASE = (typeof window !== 'undefined' && window.REBUILDERD_API) || '';
-const DISTRIBUTION = 'openwrt';
-// One big page instead of many small ones. The daemon caps nothing, and paging
-// is a cursor (`after`), so every page costs a full round-trip before the next
-// can start: the images dataset took 16 sequential requests and ~18s at 1000 a
-// time, against ~2s for the single request it fits in now.
-const PAGE_LIMIT = 50000;
+// Where snapshot.py writes, relative to this page.
+const DATA_DIR = 'data/';
+// How often cron runs snapshot.py; a snapshot older than twice this is
+// flagged as stale in the header.
+const SNAPSHOT_INTERVAL_MIN = 60;
 
 const DOWNLOADS_URL = 'https://downloads.openwrt.org';
 const REBUILDER_REPO = 'https://github.com/aparcar/openwrt-rebuilder';
 
-// Daily history written by collect_stats.py, one file per dataset, served next
-// to this file rather than by the daemon. Which release each file tracks is set
-// there (SERIES) and read back from the file, so it isn't repeated here.
+// Daily history written by snapshot.py, one file per dataset, served next to
+// this file. Which release each file tracks is set there (SERIES) and read back
+// from the file, so it isn't repeated here.
 const TRENDS = {
   firmware: { file: 'stats-firmware.json', noun: 'firmware images' },
   packages: { file: 'stats-packages.json', noun: 'packages' },
@@ -50,9 +51,6 @@ const TRENDS = {
 
 // One tab per component. `lazy` tabs list the targets and fetch a target's rows
 // when it is opened; `path` is where that kind is published under a target.
-// Filtering on component server-side also keeps out rows still in the old
-// layout (target in component, package arch in architecture) until a re-sync
-// relabels them.
 const VIEWS = [
   { id: 'firmware', label: 'Firmware images', path: '', lazy: false },
   { id: 'packages', label: 'Packages', path: 'packages/', lazy: false },
@@ -103,21 +101,17 @@ const viewRows = new Map();     // eager tab id -> promise of its rows
 let sourcesLoad = null;         // promise of the jobs, shared by lazy tabs
 const targetRows = new Map();   // lazy key -> promise of one target's rows
 const loadedTargets = new Map(); // lazy key -> one target's rows, once they are in
-const buildsById = new Map();   // build id -> its record (started_at, built_at), once fetched
+let buildsById = new Map();     // build id -> its record (started_at, built_at), once fetched
+let buildsLoad = null;          // promise of data/builds.json, fetched once
 let rebuiltSlots = [];          // [span, build id] drawn before that build was fetched
-let dashboard = null;           // queue stats
-let dashboardLoad = null;       // promise of the dashboard, fetched once
+let dashboard = null;           // queue stats, as of the snapshot
+let metaLoad = null;            // promise of data/meta.json, fetched once
 let viewReady = false;          // whether the current tab's data is in and drawn
 const trendStats = new Map();   // stats file -> promise of its contents, fetched once
 let search = '';
 let sort = SORTS[0].id;
 // Which verdicts the tree shows; all of them until the reader says otherwise.
 let shownStatuses = new Set(STATUS_ORDER);
-
-// Identity of an image across versions: everything but the version.
-function imageKey(p) {
-  return [p.release, p.component, p.name, p.architecture].join('|');
-}
 
 // ---- helpers ----
 function el(tag, attrs = {}, children = []) {
@@ -134,9 +128,13 @@ function el(tag, attrs = {}, children = []) {
   return node;
 }
 
-async function fetchJSON(path) {
-  const res = await fetch(API_BASE + path);
-  if (!res.ok) throw new Error(`${path}: ${res.status} ${res.statusText}`);
+// A snapshot file. `no-cache` still lets the browser keep its copy, but makes
+// it ask whether the file changed, so a new snapshot shows up on the next visit
+// instead of whenever the cache expires. `missing` is returned for a 404.
+async function fetchData(path, { missing } = {}) {
+  const res = await fetch(DATA_DIR + path, { cache: 'no-cache' });
+  if (res.status === 404 && missing !== undefined) return missing;
+  if (!res.ok) throw new Error(`${DATA_DIR}${path}: ${res.status} ${res.statusText}`);
   return res.json();
 }
 
@@ -178,49 +176,6 @@ function visible(pkg) {
 const filtering = () => shownStatuses.size !== STATUS_ORDER.length;
 
 // ---- data ----
-// `from` starts the cursor partway: only records with a higher id come back.
-// `total` still counts all of them, so such a fetch ends on an empty page
-// rather than on the count — one extra, empty request.
-async function fetchPaged(path, extra = {}, from = null) {
-  const records = [];
-  let after = from;
-  for (;;) {
-    const params = new URLSearchParams({
-      distribution: DISTRIBUTION,
-      limit: String(PAGE_LIMIT),
-      ...extra,
-    });
-    if (after != null) params.set('after', String(after));
-    const page = await fetchJSON(`${path}?${params}`);
-    const recs = page.records || [];
-    records.push(...recs);
-    // Stop on the record count rather than on a short page: should the daemon
-    // ever start capping `limit` below what we ask for, every page would come
-    // back short and a short-page test would silently truncate the tree.
-    if (!recs.length || (page.total != null && records.length >= page.total)) return records;
-    after = recs[recs.length - 1].id;
-  }
-}
-
-// A backstop for `seen_only`: it already returns one row per package or image,
-// so this normally passes everything through untouched. Should two versions of
-// one thing ever come back as seen, the newest (highest binary id) wins — an
-// older row would otherwise show today's verdict as if it were that version's
-// own, since a binary row only ever points at the newest build of its target.
-function collapseVersions(records) {
-  const byKey = new Map();
-  for (const r of records) {
-    const k = imageKey(r);
-    (byKey.get(k) || byKey.set(k, []).get(k)).push(r);
-  }
-  const latest = [];
-  for (const list of byKey.values()) {
-    list.sort((a, b) => b.id - a.id); // newest first
-    latest.push(list[0]);
-  }
-  return latest;
-}
-
 // Each is fetched once and kept for the page's lifetime; a failed fetch is
 // forgotten so the next attempt retries it.
 function cached(map, key, fetcher) {
@@ -232,149 +187,77 @@ function cached(map, key, fetcher) {
 
 // Every target's artifacts of one kind.
 function loadViewRows(view) {
-  return cached(viewRows, view, async () => withVerified(collapseVersions(
-    await fetchPaged('/api/v1/packages/binary', { component: view, seen_only: 'true' }))));
+  return cached(viewRows, view, () => fetchData(`${view}.json`));
 }
 
-// One job per target and release: the list a lazy tab is built from.
+// One job per target and release: the list a lazy tab is built from, and
+// which targets are pending (below).
 function loadSources() {
   if (!sourcesLoad) {
-    sourcesLoad = fetchPaged('/api/v1/packages/source', { seen_only: 'true' })
-      .catch((err) => { sourcesLoad = null; throw err; });
+    sourcesLoad = fetchData('sources.json').then((jobs) => {
+      pendingJobs.clear();
+      for (const job of jobs) if (job.pending) pendingJobs.set(jobKey(job.release, job.name), job);
+      return jobs;
+    }).catch((err) => { sourcesLoad = null; throw err; });
   }
   return sourcesLoad;
 }
 
 const targetKey = (view, job) => `${view}|${job.release}|${job.name}`;
 
-// One target's artifacts of one kind; a job's name is its target.
+// One target's artifacts of one kind; a job's name is its target, which nests
+// a level ("x86/64" -> kmods/SNAPSHOT/x86/64.json), as snapshot.py writes it.
+// A target with none of this kind has no file, hence the empty fallback.
 function loadTarget(view, job) {
   const key = targetKey(view, job);
+  const path = [view, job.release, ...job.name.split('/')].map(encodeURIComponent).join('/');
   return cached(targetRows, key, async () => {
-    const rows = await withVerified(collapseVersions(await fetchPaged('/api/v1/packages/binary', {
-      component: view, release: job.release, architecture: job.name, seen_only: 'true',
-    })));
+    const rows = await fetchData(`${path}.json`, { missing: [] });
     loadedTargets.set(key, rows);
     return rows;
   });
 }
 
-// ---- last verified rebuild ----
+// ---- pending snapshots ----
 // Upstream publishes a new snapshot of each target several times a day, more
 // often than the workers can rebuild them all, so a target's published snapshot
-// is often not rebuilt yet. Rather than turning all of its rows unknown, they
-// take their verdict from the target's last rebuilt snapshot, matched by
-// artifact name, and the target is marked pending. An artifact that snapshot
-// didn't have (a newly added device, say) stays unknown until it is rebuilt.
+// is often not rebuilt yet. snapshot.py gives its rows the verdict of the same
+// artifact from the target's last rebuilt snapshot (`verified_version` names
+// it), lists the job with that rebuild's status and build, and flags it
+// `pending`. An artifact that snapshot didn't have stays unknown.
 
 const jobKey = (release, target) => `${release}|${target}`;
 // "SNAPSHOT+r37310-6ca4da2c70" -> "r37310-6ca4da2c70"
 const versionCode = (version) => (version || '').split('+').pop();
 
-let historyLoad = null;            // promise of the two maps below, once filled
 const pendingJobs = new Map();     // jobKey -> job whose published version isn't rebuilt
-const jobHistory = new Map();      // jobKey -> its older versions that were rebuilt, newest first
-const verifiedLoads = new Map();   // jobKey -> promise of its last verified rebuild, or null
-const artifactLoads = new Map();   // build id -> promise of that rebuild's artifacts
-
-// The older versions of every pending job. They are unseen, hence no
-// seen_only; one target's versions are a few per day, so this stays small.
-function loadHistory() {
-  if (!historyLoad) {
-    historyLoad = (async () => {
-      const pending = (await loadSources()).filter((job) => job.build_id == null);
-      await Promise.all(pending.map(async (job) => {
-        const versions = await fetchPaged('/api/v1/packages/source', {
-          name: job.name, ...(job.release ? { release: job.release } : {}),
-        });
-        const key = jobKey(job.release, job.name);
-        pendingJobs.set(key, job);
-        jobHistory.set(key, versions.filter((v) => v.build_id != null).sort((a, b) => b.id - a.id));
-      }));
-    })().catch((err) => { historyLoad = null; throw err; });
-  }
-  return historyLoad;
-}
-
-function loadArtifacts(buildId) {
-  return cached(artifactLoads, buildId, () => fetchJSON(`/api/v1/builds/${buildId}/artifacts`));
-}
-
-// The rebuild a pending job's rows take their verdicts from: its newest older
-// version whose rebuild recorded artifacts, with those by name. One that
-// recorded none (a build error, or a result copied over before each snapshot
-// had its own build input) has no verdicts to give, so the next one is tried.
-function loadVerified(key) {
-  return cached(verifiedLoads, key, async () => {
-    await loadHistory();
-    for (const version of jobHistory.get(key) || []) {
-      const artifacts = await loadArtifacts(version.build_id);
-      if (artifacts.length) return { version, artifacts: new Map(artifacts.map((a) => [a.name, a])) };
-    }
-    return null;
-  });
-}
-
-// Rows of a not-yet-rebuilt version with the verdicts of their target's last
-// verified rebuild. Not fatal: should that fail to load, they stay unknown.
-async function withVerified(rows) {
-  const keys = [...new Set(rows.filter((r) => r.build_id == null).map((r) => jobKey(r.release, r.architecture)))];
-  const verified = new Map(await Promise.all(keys.map(async (key) => [
-    key, await loadVerified(key).catch((err) => { console.error(err); return null; }),
-  ])));
-  return rows.map((r) => {
-    if (r.build_id != null) return r;
-    const v = verified.get(jobKey(r.release, r.architecture));
-    const a = v && v.artifacts.get(r.name);
-    if (!a) return r;
-    return {
-      ...r,
-      status: a.status,
-      build_id: v.version.build_id,
-      artifact_id: a.id,
-      has_diffoscope: a.has_diffoscope,
-      has_attestation: a.has_attestation,
-      verified_version: v.version.version,
-    };
-  });
-}
-
-// A job as the lazy tab lists it: a pending one with the status and build of
-// its last rebuilt version.
-function shownJob(job) {
-  const last = (jobHistory.get(jobKey(job.release, job.name)) || [])[0];
-  if (job.build_id != null || !last) return job;
-  return { ...job, status: last.status, build_id: last.build_id };
-}
 
 // Next to a target's rebuild date: its published version, if that one isn't
 // rebuilt yet.
 function pendingLabel(release, target) {
   const job = pendingJobs.get(jobKey(release, target));
   if (!job) return null;
-  const rebuilt = (jobHistory.get(jobKey(release, target)) || []).length;
   return el('span', {
     class: 'pending',
     text: `${versionCode(job.version)} pending`,
     title: `${job.version} is published but not rebuilt yet`
-      + (rebuilt ? '; the verdicts shown are from the last rebuilt snapshot' : ''),
+      + (job.has_rebuild ? '; the verdicts shown are from the last rebuilt snapshot' : ''),
   });
 }
 
 // ---- rebuild dates ----
 // When rebuilderd last rebuilt a target is on its build record, not on the
-// artifacts or the job, which only carry its build_id; one build covers the
-// whole target. /api/v1/builds holds every rebuild ever made, so rather than
-// list it all, the cursor starts just below the oldest build still wanted:
-// everything from there up is recent, roughly one build per target since.
-// Targets are drawn first and get their date when this lands, so a slow
-// daemon never holds up the tree.
-async function loadBuilds(ids) {
-  const wanted = [...new Set(ids)].filter((id) => id != null && !buildsById.has(id));
-  if (!wanted.length) return;
-  const builds = await fetchPaged('/api/v1/builds', {}, Math.min(...wanted) - 1);
-  for (const b of builds) buildsById.set(b.id, b);
-  rebuiltSlots = rebuiltSlots.filter(([span, id]) => !fillRebuilt(span, id));
+// artifacts or the job, which only carry its build_id; snapshot.py collects
+// the ones the rows point at into builds.json. Targets are drawn first and get
+// their date when that lands.
+function loadBuilds() {
+  if (!buildsLoad) {
+    buildsLoad = fetchData('builds.json').then((builds) => {
+      buildsById = new Map(Object.entries(builds).map(([id, b]) => [Number(id), { id: Number(id), ...b }]));
+      rebuiltSlots = rebuiltSlots.filter(([span, id]) => !fillRebuilt(span, id));
+    }).catch((err) => { buildsLoad = null; throw err; });
+  }
+  return buildsLoad;
 }
 
 // "2026-10-09T10:03:10.937486194" -> "2026-10-09 10:03". Sliced, not parsed:
@@ -535,7 +418,7 @@ function svg(tag, attrs = {}, children = []) {
   return node;
 }
 
-// A stats file is missing until collect_stats.py has recorded that dataset
+// A stats file is missing until snapshot.py has recorded that dataset
 // once; that just means no chart, so failures resolve to null.
 function loadTrendStats(file) {
   if (!trendStats.has(file)) {
@@ -1130,23 +1013,21 @@ function showView() {
   content.innerHTML = '<p class="loading">Loading…</p>';
   document.getElementById('search-count').textContent = '';
 
-  // A lazy tab's pending targets show their last rebuilt version's status, so
-  // their history has to be in before it is drawn.
-  const data = conf.lazy
-    ? Promise.all([loadSources(), loadHistory().catch((err) => console.error(err))]).then(([jobs]) => jobs)
-    : loadViewRows(view);
-  Promise.all([data, dashboardLoad]).then(([d, dash]) => {
+  // Every tab wants the jobs, which say which targets are pending; only the
+  // lazy one can't do without them.
+  const jobs = loadSources();
+  const data = conf.lazy ? jobs : loadViewRows(view);
+  Promise.all([data, metaLoad, jobs.catch((err) => console.error(err))]).then(([d, meta]) => {
     if (view !== currentView) return;
-    if (conf.lazy) sources = d.map(shownJob);
+    if (conf.lazy) sources = d;
     else allPkgs = d;
-    dashboard = dash;
+    dashboard = meta && meta.dashboard;
     viewReady = true;
     renderOverview();
     render();
     // After drawing, not before: the dates fill in when they arrive. Not
     // fatal either, a target just goes without its date.
-    loadBuilds((conf.lazy ? sources : allPkgs).map((r) => r.build_id))
-      .catch((err) => console.error(err));
+    loadBuilds().catch((err) => console.error(err));
   }).catch((err) => {
     console.error(err);
     if (view !== currentView) return;
@@ -1155,12 +1036,37 @@ function showView() {
   });
 }
 
+// "2026-10-08T12:30:04+00:00" -> "2026-10-08 12:30 UTC". Sliced, not parsed:
+// snapshot.py always writes UTC, and the page shouldn't restate it in a local
+// timezone the reader didn't ask for.
+function snapshotTime(iso) {
+  return `${iso.slice(0, 10)} ${iso.slice(11, 16)} UTC`;
+}
+
+// When the data was taken. Should cron have stopped, the page keeps serving
+// the last snapshot, so one more than two intervals old says so.
+function renderGenerated(meta) {
+  const node = document.getElementById('generated');
+  if (!node) return;
+  if (!meta || !meta.generated) {
+    node.textContent = 'No snapshot yet: run snapshot.py to create one.';
+    return;
+  }
+  const ageMin = (Date.now() - Date.parse(meta.generated)) / 60000;
+  const stale = ageMin > 2 * SNAPSHOT_INTERVAL_MIN;
+  node.classList.toggle('stale', stale);
+  node.textContent = `Snapshot of ${snapshotTime(meta.generated)} · `
+    + (stale ? `not refreshed for ${Math.floor(ageMin / 60)} hours` : 'refreshed hourly');
+}
+
 function load() {
-  // Not fatal on its own: without the dashboard we lose the queue stats and the
-  // tree still stands. It covers the whole distribution, every kind together,
-  // since the daemon has no finer scope for it.
-  dashboardLoad = fetchJSON(`/api/v1/dashboard?distribution=${encodeURIComponent(DISTRIBUTION)}`)
+  // When the snapshot was taken, plus the daemon's dashboard as of then. Not
+  // fatal on its own: without it we lose the queue stats and the timestamp,
+  // and the tree still stands. The dashboard covers the whole distribution,
+  // every kind together, since the daemon has no finer scope for it.
+  metaLoad = fetchData('meta.json')
     .catch((err) => { console.error(err); return null; });
+  metaLoad.then(renderGenerated);
   showView();
 }
 
