@@ -55,6 +55,7 @@ target stays listed either way, since its rows might match once loaded.
 | `index.html`, `app.js`, `style.css`, `bg.jpg` | the page |
 | `snapshot.py` | hourly job writing the data the page reads, and the chart history |
 | `serve.py` | development server with an API proxy |
+| `mcp_server.py` | MCP server so AI agents can query the results and find issues |
 | `Caddyfile` | server config |
 
 ## Running
@@ -156,6 +157,34 @@ entries stay in the file, and the chart starts fresh on the new release.
   them, but losing the files loses the history.
 - The page hides a chart whose file is missing. That's the normal state until
   the first snapshot.
+
+## For AI agents (MCP)
+
+`mcp_server.py` is an [MCP](https://modelcontextprotocol.io) server over stdio,
+so an agent (Claude Code, or any MCP client) can look for reproducibility
+problems by itself. It reads the same snapshot as the page, from a directory or
+from the published site, so asking questions puts no load on the daemon.
+Python 3, no dependencies.
+
+```sh
+claude mcp add openwrt-rebuilder -- /path/to/mcp_server.py --source https://<site>
+./mcp_server.py --source /srv            # a snapshot directory instead
+```
+
+| Tool | What it gives |
+|---|---|
+| `overview` | snapshot time and staleness, build queue, pending targets, counts and reproducible % per kind |
+| `list_targets` | targets with build status, rebuild time and pending state; optional per-kind counts |
+| `find_issues` | BAD/FAIL artifacts (any statuses on request), totals per target, links; paged |
+| `target_details` | one target's counts and its BAD/FAIL artifacts |
+| `trends` | daily counts from the stats files, last day-over-day change, regression flag |
+| `get_build_log` | the end of a rebuild's log, to see why it failed |
+| `get_diffoscope` | how a BAD artifact differs from the published one |
+
+The last two are the only ones that reach the daemon, one request per call,
+via the same per-row links the Caddyfile lets through (`--api` overrides where
+they go; for a directory source it defaults to `http://127.0.0.1:8484`). Their
+output is truncated to `max_chars`.
 
 ## The API it uses
 
