@@ -17,7 +17,10 @@ Each shows:
   row per artifact with its latest verdict and links to the build log,
   diffoscope output and in-toto attestation. Each target shows when rebuilderd
   last rebuilt it ("rebuilt 2026-10-09 10:03"; hover for start and finish).
-  That is the rebuild's date, not when the upstream buildbots built it. Sortable
+  That is the rebuild's date, not when the upstream buildbots built it. A
+  target whose published snapshot isn't rebuilt yet is marked pending
+  ("r37310-6ca4da2c70 pending") and shows the verdicts of its last rebuilt
+  snapshot instead (see *Pending snapshots* below). Sortable
   by name or last result, searchable, filterable by status, and a local rebuild
   command per target.
 - **Results over time**: a daily stacked chart of good/bad/fail/unknown counts,
@@ -130,6 +133,8 @@ Everything is under `/api/v1` on the rebuilderd daemon. Responses are
 | `GET /packages/source?distribution=openwrt&seen_only=true` | the target list and each target's build status (Kmods tab) |
 | `GET /packages/binary?distribution=openwrt&component=<kind>&seen_only=true` | a tab's artifacts across all targets (Firmware images, Packages) |
 | `GET /packages/binary?…&component=kmods&release=<r>&architecture=<target>` | one target's artifacts, when it is opened (Kmods tab) |
+| `GET /packages/source?distribution=openwrt&name=<target>&release=<r>` | the older versions of a pending target, to find its last rebuilt one |
+| `GET /builds/<id>/artifacts` | that rebuild's verdicts by artifact name |
 | `GET /builds?distribution=openwrt&after=<oldest wanted build id − 1>` | each target's rebuild date, once per page load |
 | `GET /builds/<id>/log` | the per-row build log link |
 | `GET /builds/<id>/artifacts/<artifact_id>/diffoscope` | the per-row diff link, when `diffoscope_log_id` is set |
@@ -174,3 +179,12 @@ fall out of the rows it already fetches.
 - **Status.** Where a row has no artifact status of its own, a rebuild that ran
   counts as *fail* and one that hasn't run yet as *unknown*. The page and the
   collector apply the same rule, so the chart and the tree agree.
+- **Pending snapshots.** Upstream publishes a new snapshot of each target
+  several times a day, more often than the workers can rebuild them, so the
+  published snapshot of many targets is not rebuilt yet. Their rows take the
+  verdict of the same artifact name from the target's last rebuilt snapshot:
+  its newest older version whose rebuild recorded artifacts. The links then go
+  to that rebuild, and hovering the version names it. An artifact that
+  snapshot didn't have, such as a newly added device, stays *unknown* until
+  it is rebuilt. The figures therefore mean "reproducible as of each target's
+  last rebuild". The collector applies the same rule.

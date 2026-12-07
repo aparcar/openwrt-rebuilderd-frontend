@@ -346,6 +346,7 @@ main { max-width: 1100px; margin: 1.25rem auto; padding: 0 1.5rem 3rem; }
 /* when rebuilderd last rebuilt the target; empty until its build is fetched */
 .rebuilt { font-size: 0.75rem; color: var(--muted); font-family: "Courier New", monospace; }
 .rebuilt:empty { display: none; }
+.pending { font-size: 0.75rem; color: var(--status-unknown); font-family: "Courier New", monospace; }
 .subgroup-counts { font-size: 0.8rem; color: var(--muted); }
 .subgroup-counts .count { font-weight: bold; margin-right: 0.6rem; }
 

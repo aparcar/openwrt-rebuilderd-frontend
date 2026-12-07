@@ -48,23 +48,71 @@ def fetch_json(url):
         return json.load(resp)
 
 
-def fetch_rows(api, component, release):
-    """Every seen artifact of one kind and release, following the `after` cursor."""
+def fetch_paged(api, path, params):
+    """Every record of a listing, following the `after` cursor."""
     rows, after = [], None
     while True:
-        params = {
-            "distribution": DISTRIBUTION, "component": component, "release": release,
-            "limit": PAGE_LIMIT, "seen_only": "true",
-        }
+        query = {"distribution": DISTRIBUTION, "limit": PAGE_LIMIT, **params}
         if after is not None:
-            params["after"] = after
-        page = fetch_json(f"{api}/api/v1/packages/binary?{urllib.parse.urlencode(params)}")
+            query["after"] = after
+        page = fetch_json(f"{api}/api/v1/{path}?{urllib.parse.urlencode(query)}")
         recs = page.get("records") or []
         rows.extend(recs)
         total = page.get("total")
         if not recs or (total is not None and len(rows) >= total):
             return rows
         after = recs[-1]["id"]
+
+
+def fetch_rows(api, component, release):
+    """Every seen artifact of one kind and release."""
+    return fetch_paged(api, "packages/binary", {
+        "component": component, "release": release, "seen_only": "true",
+    })
+
+
+def last_verified(api):
+    """(release, target) -> (build id, artifacts by name) of the last verified
+    rebuild of every target whose published version isn't rebuilt yet.
+
+    Same rule as loadVerified() in app.js: the newest older version whose
+    rebuild recorded artifacts.
+    """
+    verified = {}
+    jobs = fetch_paged(api, "packages/source", {"seen_only": "true"})
+    for job in jobs:
+        if job.get("build_id") is not None:
+            continue
+        params = {"name": job["name"]}
+        if job.get("release"):
+            params["release"] = job["release"]
+        versions = fetch_paged(api, "packages/source", params)
+        rebuilt = sorted(
+            (v for v in versions if v.get("build_id") is not None),
+            key=lambda v: v["id"], reverse=True,
+        )
+        for version in rebuilt:
+            artifacts = fetch_json(f"{api}/api/v1/builds/{version['build_id']}/artifacts")
+            if artifacts:
+                verified[(job.get("release"), job["name"])] = (
+                    version["build_id"], {a["name"]: a for a in artifacts},
+                )
+                break
+    return verified
+
+
+def with_verified(rows, verified):
+    """Rows of a not-yet-rebuilt version with the verdicts of their target's
+    last verified rebuild, like withVerified() in app.js."""
+    out = []
+    for r in rows:
+        if r.get("build_id") is None:
+            build_id, artifacts = verified.get((r.get("release"), r.get("architecture")), (None, {}))
+            a = artifacts.get(r["name"])
+            if a:
+                r = {**r, "status": a["status"], "build_id": build_id}
+        out.append(r)
+    return out
 
 
 def status_of(row):
@@ -119,11 +167,13 @@ def main():
     now = datetime.datetime.now(datetime.timezone.utc)
     today = now.date().isoformat()
     missing = []
+    verified = last_verified(api)
 
     for component, release, filename in SERIES:
         # Belt and braces: the daemon filters, but a row still in the old layout
         # (target in component) must never be counted as a kind.
         rows = [r for r in fetch_rows(api, component, release) if r.get("component") == component]
+        rows = with_verified(rows, verified)
         name = f"{component}/{release}"
         # No rows means the daemon has nothing seen for this release (a sync gap
         # or the release not being tracked) — not that everything regressed.

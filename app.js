@@ -232,8 +232,8 @@ function cached(map, key, fetcher) {
 
 // Every target's artifacts of one kind.
 function loadViewRows(view) {
-  return cached(viewRows, view, async () => collapseVersions(
-    await fetchPaged('/api/v1/packages/binary', { component: view, seen_only: 'true' })));
+  return cached(viewRows, view, async () => withVerified(collapseVersions(
+    await fetchPaged('/api/v1/packages/binary', { component: view, seen_only: 'true' }))));
 }
 
 // One job per target and release: the list a lazy tab is built from.
@@ -251,11 +251,113 @@ const targetKey = (view, job) => `${view}|${job.release}|${job.name}`;
 function loadTarget(view, job) {
   const key = targetKey(view, job);
   return cached(targetRows, key, async () => {
-    const rows = collapseVersions(await fetchPaged('/api/v1/packages/binary', {
+    const rows = await withVerified(collapseVersions(await fetchPaged('/api/v1/packages/binary', {
       component: view, release: job.release, architecture: job.name, seen_only: 'true',
-    }));
+    })));
     loadedTargets.set(key, rows);
     return rows;
+  });
+}
+
+// ---- last verified rebuild ----
+// Upstream publishes a new snapshot of each target several times a day, more
+// often than the workers can rebuild them all, so a target's published snapshot
+// is often not rebuilt yet. Rather than turning all of its rows unknown, they
+// take their verdict from the target's last rebuilt snapshot, matched by
+// artifact name, and the target is marked pending. An artifact that snapshot
+// didn't have (a newly added device, say) stays unknown until it is rebuilt.
+
+const jobKey = (release, target) => `${release}|${target}`;
+// "SNAPSHOT+r37310-6ca4da2c70" -> "r37310-6ca4da2c70"
+const versionCode = (version) => (version || '').split('+').pop();
+
+let historyLoad = null;            // promise of the two maps below, once filled
+const pendingJobs = new Map();     // jobKey -> job whose published version isn't rebuilt
+const jobHistory = new Map();      // jobKey -> its older versions that were rebuilt, newest first
+const verifiedLoads = new Map();   // jobKey -> promise of its last verified rebuild, or null
+const artifactLoads = new Map();   // build id -> promise of that rebuild's artifacts
+
+// The older versions of every pending job. They are unseen, hence no
+// seen_only; one target's versions are a few per day, so this stays small.
+function loadHistory() {
+  if (!historyLoad) {
+    historyLoad = (async () => {
+      const pending = (await loadSources()).filter((job) => job.build_id == null);
+      await Promise.all(pending.map(async (job) => {
+        const versions = await fetchPaged('/api/v1/packages/source', {
+          name: job.name, ...(job.release ? { release: job.release } : {}),
+        });
+        const key = jobKey(job.release, job.name);
+        pendingJobs.set(key, job);
+        jobHistory.set(key, versions.filter((v) => v.build_id != null).sort((a, b) => b.id - a.id));
+      }));
+    })().catch((err) => { historyLoad = null; throw err; });
+  }
+  return historyLoad;
+}
+
+function loadArtifacts(buildId) {
+  return cached(artifactLoads, buildId, () => fetchJSON(`/api/v1/builds/${buildId}/artifacts`));
+}
+
+// The rebuild a pending job's rows take their verdicts from: its newest older
+// version whose rebuild recorded artifacts, with those by name. One that
+// recorded none (a build error, or a result copied over before each snapshot
+// had its own build input) has no verdicts to give, so the next one is tried.
+function loadVerified(key) {
+  return cached(verifiedLoads, key, async () => {
+    await loadHistory();
+    for (const version of jobHistory.get(key) || []) {
+      const artifacts = await loadArtifacts(version.build_id);
+      if (artifacts.length) return { version, artifacts: new Map(artifacts.map((a) => [a.name, a])) };
+    }
+    return null;
+  });
+}
+
+// Rows of a not-yet-rebuilt version with the verdicts of their target's last
+// verified rebuild. Not fatal: should that fail to load, they stay unknown.
+async function withVerified(rows) {
+  const keys = [...new Set(rows.filter((r) => r.build_id == null).map((r) => jobKey(r.release, r.architecture)))];
+  const verified = new Map(await Promise.all(keys.map(async (key) => [
+    key, await loadVerified(key).catch((err) => { console.error(err); return null; }),
+  ])));
+  return rows.map((r) => {
+    if (r.build_id != null) return r;
+    const v = verified.get(jobKey(r.release, r.architecture));
+    const a = v && v.artifacts.get(r.name);
+    if (!a) return r;
+    return {
+      ...r,
+      status: a.status,
+      build_id: v.version.build_id,
+      artifact_id: a.id,
+      has_diffoscope: a.has_diffoscope,
+      has_attestation: a.has_attestation,
+      verified_version: v.version.version,
+    };
+  });
+}
+
+// A job as the lazy tab lists it: a pending one with the status and build of
+// its last rebuilt version.
+function shownJob(job) {
+  const last = (jobHistory.get(jobKey(job.release, job.name)) || [])[0];
+  if (job.build_id != null || !last) return job;
+  return { ...job, status: last.status, build_id: last.build_id };
+}
+
+// Next to a target's rebuild date: its published version, if that one isn't
+// rebuilt yet.
+function pendingLabel(release, target) {
+  const job = pendingJobs.get(jobKey(release, target));
+  if (!job) return null;
+  const rebuilt = (jobHistory.get(jobKey(release, target)) || []).length;
+  return el('span', {
+    class: 'pending',
+    text: `${versionCode(job.version)} pending`,
+    title: `${job.version} is published but not rebuilt yet`
+      + (rebuilt ? '; the verdicts shown are from the last rebuilt snapshot' : ''),
   });
 }
 
@@ -357,6 +459,7 @@ function renderOverview() {
       sub: `${c.GOOD} good · ${c.BAD} bad · ${c.FAIL} fail · ${c.UNKWN} unknown (${total})`,
     };
   }
+  if (pendingJobs.size) first.sub += ` · ${pendingJobs.size} targets awaiting rebuild`;
 
   const items = [
     first,
@@ -382,9 +485,10 @@ function renderLinks(pkg) {
     el('a', { href: `${API_BASE}${path}`, target: '_blank', rel: 'noreferrer', title, text })
   );
   add(`/api/v1/builds/${pkg.build_id}/log`, 'build log', 'log');
-  if (pkg.artifact_id && pkg.diffoscope_log_id != null)
+  // has_* on rows that took their verdict from an older rebuild
+  if (pkg.artifact_id && (pkg.diffoscope_log_id != null || pkg.has_diffoscope))
     add(`/api/v1/builds/${pkg.build_id}/artifacts/${pkg.artifact_id}/diffoscope`, 'diffoscope', 'diff');
-  if (pkg.artifact_id && pkg.attestation_log_id != null)
+  if (pkg.artifact_id && (pkg.attestation_log_id != null || pkg.has_attestation))
     add(`/api/v1/builds/${pkg.build_id}/artifacts/${pkg.artifact_id}/attestation`, 'attestation', 'attest');
   return links;
 }
@@ -393,7 +497,11 @@ function renderPkg(pkg) {
   const row = el('div', { class: 'pkg-row' }, [
     el('span', { class: `dot ${STATUS_LABEL[statusOf(pkg)]}` }),
     el('span', { class: 'pkg-name', text: pkg.name }),
-    el('span', { class: 'pkg-version', text: pkg.version }),
+    el('span', {
+      class: 'pkg-version',
+      text: pkg.version,
+      title: pkg.verified_version ? `verdict from the rebuild of ${pkg.verified_version}` : null,
+    }),
   ]);
   const links = renderLinks(pkg);
   if (links) row.appendChild(links);
@@ -784,6 +892,7 @@ function renderEager() {
       sub.appendChild(el('summary', { class: 'subgroup-title' }, [
         el('span', { class: 'subgroup-name', text: target }),
         rebuiltLabel(targetBuild(targetPkgs)),
+        pendingLabel(release, target),
         countBar(c, 'subgroup-counts'),
       ]));
       sub.appendChild(renderTargetBody(target, release, targetPkgs));
@@ -855,7 +964,8 @@ function renderLazyTarget(view, job) {
       el('span', { class: 'count', text: 'open to load' }),
     ]);
   sub.appendChild(el('summary', { class: 'subgroup-title' }, [
-    el('span', { class: 'subgroup-name', text: job.name }), rebuiltLabel(job.build_id), summary,
+    el('span', { class: 'subgroup-name', text: job.name }), rebuiltLabel(job.build_id),
+    pendingLabel(job.release, job.name), summary,
   ]));
 
   if (rows) {
@@ -1020,10 +1130,14 @@ function showView() {
   content.innerHTML = '<p class="loading">Loading…</p>';
   document.getElementById('search-count').textContent = '';
 
-  const data = conf.lazy ? loadSources() : loadViewRows(view);
+  // A lazy tab's pending targets show their last rebuilt version's status, so
+  // their history has to be in before it is drawn.
+  const data = conf.lazy
+    ? Promise.all([loadSources(), loadHistory().catch((err) => console.error(err))]).then(([jobs]) => jobs)
+    : loadViewRows(view);
   Promise.all([data, dashboardLoad]).then(([d, dash]) => {
     if (view !== currentView) return;
-    if (conf.lazy) sources = d;
+    if (conf.lazy) sources = d.map(shownJob);
     else allPkgs = d;
     dashboard = dash;
     viewReady = true;
