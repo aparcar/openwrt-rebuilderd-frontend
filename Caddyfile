@@ -5,8 +5,18 @@
 
 encode gzip
 
-handle /api/* {
+# The page reads static snapshots (snapshot.py, hourly), never the API.
+# Visitors only reach the daemon through the per-row links: one build log,
+# diffoscope or attestation per click, plus the public key the footer points
+# to. Those are single-row lookups; the listings that overloaded the daemon
+# are not let through.
+@links path_regexp ^/api/v1/(builds/[0-9]+/(log|artifacts/[0-9]+/(diffoscope|attestation))|meta/public-keys)$
+handle @links {
     reverse_proxy {$REBUILDERD_UPSTREAM:127.0.0.1:8484}
+}
+
+handle /api/* {
+    respond "Not available here; this page is served from hourly snapshots." 403
 }
 
 handle {

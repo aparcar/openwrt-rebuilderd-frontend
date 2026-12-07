@@ -5,6 +5,13 @@ instance: verification rebuilds of OpenWrt targets, built from source, and
 everything they produce — firmware images, packages and kmods.
 Plain HTML, CSS and JavaScript — no build step, no dependencies.
 
+The page never queries the daemon. `snapshot.py` runs hourly from cron, fetches
+everything once and writes it out as static JSON, which is all the page reads.
+Visitors therefore put no load on the daemon's database; only the per-row log,
+diffoscope and attestation links reach it, one request per click. The header
+says when the snapshot was taken, and turns yellow once it is more than two
+hours old.
+
 Based on [rebuilderd-website](https://gitlab.archlinux.org/archlinux/rebuilderd-website).
 
 ## What it shows
@@ -24,7 +31,7 @@ Each shows:
   by name or last result, searchable, filterable by status, and a local rebuild
   command per target.
 - **Results over time**: a daily stacked chart of good/bad/fail/unknown counts,
-  drawn from the files `collect_stats.py` writes.
+  drawn from the stats files `snapshot.py` keeps.
 
 The tab, sort, search and status filter live in the query string, so any view
 can be bookmarked — `?view=kmods&status=bad,fail` is the failures of the kmods
@@ -46,14 +53,25 @@ target stays listed either way, since its rows might match once loaded.
 | File | Purpose |
 |---|---|
 | `index.html`, `app.js`, `style.css`, `bg.jpg` | the page |
-| `collect_stats.py` | daily collector for the charts |
+| `snapshot.py` | hourly job writing the data the page reads, and the chart history |
 | `serve.py` | development server with an API proxy |
 | `Caddyfile` | server config |
 
 ## Running
 
-For development, `serve.py` serves this directory and proxies `/api/*` to a
-daemon, so the page and the API share an origin:
+First take a snapshot. It writes `data/` and the `stats-*.json` files into the
+directory the page is served from:
+
+```sh
+./snapshot.py                                                     # daemon on 127.0.0.1:8484
+./snapshot.py --api https://rebuilder-01.infra.openwrt.org
+./snapshot.py --output-dir /srv                                   # where Caddy serves from
+```
+
+Options: `--api` (default `http://127.0.0.1:8484`) and `--output-dir` (default:
+the script's own directory). Python 3, no dependencies. Then serve the
+directory; for development `serve.py` does that on http://127.0.0.1:8882 and
+proxies `/api/*` to a daemon for the per-row links:
 
 ```sh
 ./serve.py                                                    # daemon on 127.0.0.1:8484
@@ -61,38 +79,62 @@ daemon, so the page and the API share an origin:
 ./serve.py --port 9000
 ```
 
-It then serves http://127.0.0.1:8882. Python 3, no dependencies.
-
 ### In production
 
-The `Caddyfile` serves the directory and reverse-proxies `/api/*` to the daemon,
-so the page and the API share an origin. It works as is with `caddy run`, which
-serves http://localhost:8882 against a daemon on `127.0.0.1:8484`. Override it
-through the environment:
+Run the snapshot hourly, next to the daemon:
+
+```cron
+7 * * * *  /path/to/snapshot.py --output-dir /srv
+```
+
+The `Caddyfile` serves the directory and proxies only the per-row links to the
+daemon: `/api/v1/builds/<id>/log`, `…/artifacts/<id>/diffoscope`,
+`…/artifacts/<id>/attestation` and `/api/v1/meta/public-keys`. Everything else
+under `/api/` gets a 403, so nobody can run the expensive listings against the
+daemon through it. It works as is with `caddy run`, which serves
+http://localhost:8882 against a daemon on `127.0.0.1:8484`. Override it through
+the environment:
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `SITE_ADDRESS` | `http://localhost:8882` | address to listen on |
 | `REBUILDERD_UPSTREAM` | `127.0.0.1:8484` | rebuilderd daemon |
-| `SITE_ROOT` | `.` | directory holding the page and the stats files |
+| `SITE_ROOT` | `.` | directory holding the page and the snapshot |
 
-To point the page at an API on another origin instead, set
-`window.REBUILDERD_API` before `app.js` loads. The daemon then needs to allow
-cross-origin requests.
+To point the links at a daemon on another origin instead, set
+`window.REBUILDERD_API` before `app.js` loads.
 
-## Charts over time
+## The snapshot
 
-`collect_stats.py` records one entry per day. Run it daily, shortly after the
-daemon's sync, writing into the directory the page is served from:
+Each run writes, under `--output-dir`:
 
-```cron
-30 1 * * *  /path/to/collect_stats.py --output-dir /srv
-```
+| File | Contents |
+|---|---|
+| `data/meta.json` | when the snapshot was taken, and the daemon's dashboard (build queue) |
+| `data/sources.json` | one job per target and release; pending ones flagged |
+| `data/builds.json` | start and finish time of every build the rows point at |
+| `data/firmware.json`, `data/packages.json` | every target's artifacts of that kind |
+| `data/kmods/<release>/<target>.json` | one target's kmods, loaded when it is opened |
+| `stats-<kind>.json` | daily history for the charts |
 
-Options: `--api` (default `http://127.0.0.1:8484`) and `--output-dir` (default:
-the script's own directory). It needs Python 3 and nothing else.
+Notes:
 
-Tracked series are set in `SERIES` at the top of the script:
+- It fetches everything before writing anything, so a daemon failure halfway
+  leaves the previous snapshot whole. Files are written atomically and
+  world-readable, `meta.json` last; per-target files of targets that are gone
+  are removed.
+- A run still going when the next starts makes that one skip itself, so a slow
+  daemon never gets two full fetches at once.
+- Rows keep only the fields the page uses, which about halves the files.
+- The page fetches the files with `cache: 'no-cache'`, so browsers revalidate
+  (ETag) and a new snapshot shows on the next visit.
+- Counting kmods means paging through all of them, about 110k rows for
+  SNAPSHOT. Once an hour next to the daemon that is fine, and it's exactly what
+  the page no longer does per visit.
+
+### Charts over time
+
+Tracked series are set in `SERIES` at the top of `snapshot.py`:
 
 | Component | Release | File |
 |---|---|---|
@@ -104,44 +146,38 @@ Tracked series are set in `SERIES` at the top of the script:
 file, so moving a series to a new release is a one-line change there. Older
 entries stay in the file, and the chart starts fresh on the new release.
 
-Counting kmods means paging through every one of them, about 110k rows for
-SNAPSHOT. That's fine once a day next to the daemon, and it's exactly what the
-page avoids doing in the browser.
-
-Notes:
-
-- Re-running on the same UTC day replaces that day's entry.
-- A series with no rows is skipped for the day rather than recorded as zero,
-  and the script exits 1 so cron reports it.
-- Files are written atomically and world-readable, since they're served live.
-- The stats files are server data and are gitignored. The history lives only
-  there — back them up if it matters, because a daemon database reset doesn't
-  touch them, but losing the files loses the history.
+- One entry per UTC day. Every run replaces today's, so a day's point is the
+  last snapshot taken that day.
+- A series with no rows is skipped rather than recorded as zero, and the script
+  exits 1 so cron reports it.
+- The stats files and `data/` are server data and are gitignored. `data/` is
+  rebuilt every hour, but the chart history lives only in the stats files —
+  back them up if it matters, because a daemon database reset doesn't touch
+  them, but losing the files loses the history.
 - The page hides a chart whose file is missing. That's the normal state until
-  the collector has run once.
+  the first snapshot.
 
 ## The API it uses
 
-Everything is under `/api/v1` on the rebuilderd daemon. Responses are
+`snapshot.py` makes these requests; the page only follows the last three, as
+links. Everything is under `/api/v1` on the rebuilderd daemon. Responses are
 `{ "total": n, "records": [...] }`; paging is a cursor, `limit` plus
-`after=<last id>`, which both the page and the collector follow until they have
-`total` records.
+`after=<last id>`, followed until there are `total` records.
 
 | Request | Used for |
 |---|---|
-| `GET /dashboard?distribution=openwrt` | the build-queue box |
-| `GET /packages/source?distribution=openwrt&seen_only=true` | the target list and each target's build status (Kmods tab) |
-| `GET /packages/binary?distribution=openwrt&component=<kind>&seen_only=true` | a tab's artifacts across all targets (Firmware images, Packages) |
-| `GET /packages/binary?…&component=kmods&release=<r>&architecture=<target>` | one target's artifacts, when it is opened (Kmods tab) |
+| `GET /dashboard?distribution=openwrt` | the build-queue box (`meta.json`) |
+| `GET /packages/source?distribution=openwrt&seen_only=true` | the target list and each target's build status (`sources.json`) |
+| `GET /packages/binary?distribution=openwrt&component=<kind>&seen_only=true` | every artifact of a kind; kmods are split per target |
 | `GET /packages/source?distribution=openwrt&name=<target>&release=<r>` | the older versions of a pending target, to find its last rebuilt one |
 | `GET /builds/<id>/artifacts` | that rebuild's verdicts by artifact name |
-| `GET /builds?distribution=openwrt&after=<oldest wanted build id − 1>` | each target's rebuild date, once per page load |
+| `GET /builds?distribution=openwrt&after=<oldest wanted build id − 1>` | each target's rebuild date (`builds.json`) |
 | `GET /builds/<id>/log` | the per-row build log link |
 | `GET /builds/<id>/artifacts/<artifact_id>/diffoscope` | the per-row diff link, when `diffoscope_log_id` is set |
 | `GET /builds/<id>/artifacts/<artifact_id>/attestation` | the per-row attestation link, when `attestation_log_id` is set |
 
-`architecture` is a target, so its `/` must be URL-encoded (`x86%2F64`);
-`URLSearchParams` does that.
+`name` is a target, so its `/` must be URL-encoded (`x86%2F64`); `urlencode`
+does that.
 
 Fields this page relies on: `name`, `version`, `release`, `component`,
 `architecture`, `url`, `status`, `build_id`, `artifact_id`,
@@ -158,27 +194,24 @@ fall out of the rows it already fetches.
   is one job (source package) per target and release. Its single build produces
   all of the target's artifacts, so they share one build and one build log.
   Each artifact's `architecture` is its target (`x86/64`) and its `component`
-  is its kind (`firmware`, `packages` or `kmods`). The page and the collector
-  filter on `component` server-side, which also keeps out rows still in the old
+  is its kind (`firmware`, `packages` or `kmods`). The snapshot filters on
+  `component` server-side, which also keeps out rows still in the old
   layout (target in `component`) until a re-sync relabels them. The
   build-queue numbers come from the daemon's dashboard, which covers the whole
   distribution.
-- **`seen_only`.** Both the page and the collector ask the daemon for
-  `seen_only` rows, so each artifact appears once, at its published version.
+- **`seen_only`.** The snapshot asks the daemon for `seen_only` rows, so each artifact appears once, at its published version.
   The flag is only as good as the last sync. Unseen rows simply don't appear, so
   if artifacts you expect are missing, check that first.
 - **Latest result only.** There's no rebuild history: `/api/v1/builds` holds
-  every rebuild ever recorded, which on a large database is tens of MB. The page
-  only reads the tail of it for the rebuild dates. Artifacts and jobs carry just
-  a `build_id`, and the date is on the build record (`started_at`, `built_at`),
-  so the page asks for builds from just below the oldest one it needs (the
-  `after` cursor). That's roughly one build per target since then, not the
-  whole history. The dates fill in after the tree is drawn, so a slow daemon
-  doesn't hold up the page. The daemon sends these times without a timezone,
-  and the page shows them as sent.
+  every rebuild ever recorded, which on a large database is tens of MB.
+  Artifacts and jobs carry just a `build_id`, and the date is on the build
+  record (`started_at`, `built_at`), so the snapshot asks for builds from just
+  below the oldest one it needs (the `after` cursor). That's roughly one build
+  per target since then, not the whole history. The daemon sends these times
+  without a timezone, and the page shows them as sent.
 - **Status.** Where a row has no artifact status of its own, a rebuild that ran
-  counts as *fail* and one that hasn't run yet as *unknown*. The page and the
-  collector apply the same rule, so the chart and the tree agree.
+  counts as *fail* and one that hasn't run yet as *unknown*. The page and
+  `snapshot.py` apply the same rule, so the chart and the tree agree.
 - **Pending snapshots.** Upstream publishes a new snapshot of each target
   several times a day, more often than the workers can rebuild them, so the
   published snapshot of many targets is not rebuilt yet. Their rows take the
@@ -187,4 +220,5 @@ fall out of the rows it already fetches.
   to that rebuild, and hovering the version names it. An artifact that
   snapshot didn't have, such as a newly added device, stays *unknown* until
   it is rebuilt. The figures therefore mean "reproducible as of each target's
-  last rebuild". The collector applies the same rule.
+  last rebuild". `snapshot.py` resolves this when it runs, so the page just
+  reads the result.
