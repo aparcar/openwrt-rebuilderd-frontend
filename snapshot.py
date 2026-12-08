@@ -13,7 +13,7 @@ Each run fetches everything once and writes, under --output-dir:
     data/firmware.json                    every target's firmware images
     data/packages.json                    every target's packages
     data/kmods/<release>/<target>.json    one target's kmods, loaded when opened
-    stats-<kind>.json                     daily history for the charts
+    stats-<kind>[-<release>].json         daily history for the charts
 
 The stats files keep one entry per UTC day, and every run replaces today's, so
 a day's point is the last snapshot taken that day.
@@ -46,15 +46,30 @@ KINDS = ["firmware", "packages", "kmods"]
 # (kmods, ~93% of all artifacts) get a file per target instead.
 EAGER = {"firmware", "packages"}
 
-# (component, release, file) per chart; app.js maps each tab to its file
-# (TRENDS) and takes the release from the file itself, so this is the one place
-# a release is set. Bumping a release keeps the older entries in the file, each
-# tagged with its own release, and the chart starts over on the new one.
-SERIES = [
-    ("firmware", "SNAPSHOT", "stats-firmware.json"),
-    ("packages", "SNAPSHOT", "stats-packages.json"),
-    ("kmods", "SNAPSHOT", "stats-kmods.json"),
-]
+# A chart per kind and release, for every release the daemon has jobs for, so
+# syncing a new release (rebuilderd-sync.conf) is all it takes to chart it.
+# SNAPSHOT keeps the file names it always had, which hold its history; other
+# releases get their own ("stats-kmods-openwrt-25.12.json"). meta.json lists
+# them, which is how app.js finds a chart. Each entry is tagged with its
+# release, so the chart only ever draws the release the file is named for.
+def stats_file(kind, release):
+    if release == "SNAPSHOT":
+        return f"stats-{kind}.json"
+    return f"stats-{kind}-{release}.json"
+
+
+def release_order(release):
+    """Sort key: SNAPSHOT (main) first, then release branches newest first
+    ("openwrt-25.12" before "openwrt-24.10"), then anything else by name.
+    app.js lists the releases in this order and opens the first one."""
+    if release in ("SNAPSHOT", "main"):
+        return (0, ())
+    version = release.removeprefix("openwrt-").removeprefix("v").removesuffix("-SNAPSHOT")
+    try:
+        return (1, tuple(-int(n) for n in version.split(".")))
+    except ValueError:
+        return (2, (release,))
+
 
 # Only the fields the page reads. Dropping url, last_seen and friends roughly
 # halves the files. The last three are set only on rows that took their
@@ -269,35 +284,37 @@ def prune(root, keep):
             os.rmdir(dirpath)
 
 
-def update_stats(out_dir, rows_by_kind, now):
+def update_stats(out_dir, rows_by_kind, releases, now):
     today = now.date().isoformat()
     missing = []
-    for component, release, filename in SERIES:
-        rows = [r for r in rows_by_kind[component] if r.get("release") == release]
-        name = f"{component}/{release}"
-        # No rows means the daemon has nothing seen for this release (a sync gap
-        # or the release not being tracked), not that everything regressed.
-        # Recording it would draw a cliff to 0%, so leave today's entry alone.
-        if not rows:
-            print(f"{name}: no seen rows, not recording {today}", file=sys.stderr)
-            missing.append(name)
-            continue
-        path = os.path.join(out_dir, filename)
-        try:
-            with open(path) as f:
-                points = json.load(f).get("points", [])
-        except FileNotFoundError:
-            points = []
-        entry = {"date": today, "release": release, **tally(rows)}
-        points = sorted([e for e in points if e.get("date") != today] + [entry], key=lambda e: e["date"])
-        write_json(path, {
-            "distribution": DISTRIBUTION,
-            "component": component,
-            "release": release,
-            "updated": now.isoformat(timespec="seconds"),
-            "points": points,
-        }, pretty=True)
-        print(f"{name} -> {filename}: {entry}")
+    for release in releases:
+        for component in KINDS:
+            rows = [r for r in rows_by_kind[component] if r.get("release") == release]
+            name = f"{component}/{release}"
+            filename = stats_file(component, release)
+            # No rows means the daemon has nothing seen for this release (a sync
+            # gap), not that everything regressed. Recording it would draw a
+            # cliff to 0%, so leave today's entry alone.
+            if not rows:
+                print(f"{name}: no seen rows, not recording {today}", file=sys.stderr)
+                missing.append(name)
+                continue
+            path = os.path.join(out_dir, filename)
+            try:
+                with open(path) as f:
+                    points = json.load(f).get("points", [])
+            except FileNotFoundError:
+                points = []
+            entry = {"date": today, "release": release, **tally(rows)}
+            points = sorted([e for e in points if e.get("date") != today] + [entry], key=lambda e: e["date"])
+            write_json(path, {
+                "distribution": DISTRIBUTION,
+                "component": component,
+                "release": release,
+                "updated": now.isoformat(timespec="seconds"),
+                "points": points,
+            }, pretty=True)
+            print(f"{name} -> {filename}: {entry}")
     return missing
 
 
@@ -329,6 +346,7 @@ def main():
     history = fetch_history(api, jobs)
     verified = last_verified(api, history)
     sources = [shown_job(j, history) for j in jobs]
+    releases = sorted({j["release"] for j in sources if j.get("release")}, key=release_order)
     rows_by_kind = {kind: with_verified(fetch_kind(api, kind), verified) for kind in KINDS}
     builds = fetch_builds(api, [j.get("build_id") for j in sources]
                           + [r.get("build_id") for rows in rows_by_kind.values() for r in rows])
@@ -352,13 +370,19 @@ def main():
     write_json(os.path.join(data_dir, "meta.json"), {
         "generated": now.isoformat(timespec="seconds"),
         "dashboard": dashboard,
+        "releases": releases,
+        "stats": {r: {kind: stats_file(kind, r) for kind in KINDS} for r in releases},
     })
     counts = ", ".join(f"{len(rows)} {kind}" for kind, rows in rows_by_kind.items())
     pending = sum(1 for j in sources if j.get("pending"))
     print(f"snapshot {now:%Y-%m-%d %H:%M} UTC in {time.monotonic() - started:.0f}s: "
-          f"{len(sources)} targets ({pending} pending), {counts}")
+          f"{len(sources)} targets ({pending} pending) in {', '.join(releases) or 'no release'}, {counts}")
 
-    missing = update_stats(out_dir, rows_by_kind, now)
+    missing = update_stats(out_dir, rows_by_kind, releases, now)
+    if not releases:
+        # Not one job seen: the sync is broken, there's nothing to chart.
+        print("no seen jobs in any release, nothing recorded", file=sys.stderr)
+        missing.append("all releases")
     # Non-zero so cron mails someone when a series went unrecorded.
     return 1 if missing else 0
 

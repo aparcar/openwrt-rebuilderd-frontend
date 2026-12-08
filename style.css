@@ -150,6 +150,16 @@ h1 em { color: #ffe680; font-style: italic; }
   cursor: default;
 }
 
+/* release switch: same look as the dataset toggle, labelled to tell them apart */
+.release-buttons[hidden] { display: none; }
+.release-buttons::before {
+  content: 'release';
+  align-self: center;
+  margin-right: 0.1rem;
+  font-size: 0.8rem;
+  color: #e6eef2;
+}
+
 /* sort sits after the search box; a label keeps the two toggles distinct */
 .sort-buttons::before {
   content: 'sort';

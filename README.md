@@ -16,6 +16,15 @@ Based on [rebuilderd-website](https://gitlab.archlinux.org/archlinux/rebuilderd-
 
 ## What it shows
 
+Each release rebuilderd syncs is shown on its own: SNAPSHOT (the main branch)
+and the snapshots of the latest release branch (rebuilderd release
+`openwrt-25.12`, published and shown as `25.12-SNAPSHOT`). A **release**
+switch in the toolbar picks one; overview, tree and chart then cover that
+release only. The page lists whatever releases the snapshot has, SNAPSHOT
+first and then release branches newest first, so syncing another release
+needs no change here. The build-queue box is the exception: the daemon's
+dashboard has no per-release scope, so it counts all releases together.
+
 One tab per kind of artifact: **Firmware images**, **Packages** and **Kmods**.
 Each shows:
 
@@ -33,9 +42,10 @@ Each shows:
 - **Results over time**: a daily stacked chart of good/bad/fail/unknown counts,
   drawn from the stats files `snapshot.py` keeps.
 
-The tab, sort, search and status filter live in the query string, so any view
-can be bookmarked — `?view=kmods&status=bad,fail` is the failures of the kmods
-tab.
+The tab, release, sort, search and status filter live in the query string, so
+any view can be bookmarked — `?view=kmods&release=openwrt-25.12&status=bad,fail`
+is the failures of the 25.12 kmods tab. The default release (SNAPSHOT) is left
+out of the URL.
 
 The **show** toggles pick which verdicts the tree lists; all four start on, and
 the last one on can't be switched off. They only filter what is displayed: the
@@ -111,12 +121,12 @@ Each run writes, under `--output-dir`:
 
 | File | Contents |
 |---|---|
-| `data/meta.json` | when the snapshot was taken, and the daemon's dashboard (build queue) |
+| `data/meta.json` | when the snapshot was taken, the daemon's dashboard (build queue), the releases in order and each one's stats files |
 | `data/sources.json` | one job per target and release; pending ones flagged |
 | `data/builds.json` | start and finish time of every build the rows point at |
 | `data/firmware.json`, `data/packages.json` | every target's artifacts of that kind |
 | `data/kmods/<release>/<target>.json` | one target's kmods, loaded when it is opened |
-| `stats-<kind>.json` | daily history for the charts |
+| `stats-<kind>.json`, `stats-<kind>-<release>.json` | daily history for the charts |
 
 Notes:
 
@@ -135,22 +145,24 @@ Notes:
 
 ### Charts over time
 
-Tracked series are set in `SERIES` at the top of `snapshot.py`:
+There is a series per kind and release, for every release the daemon has
+jobs for:
 
-| Component | Release | File |
-|---|---|---|
-| `firmware` | `SNAPSHOT` | `stats-firmware.json` |
-| `packages` | `SNAPSHOT` | `stats-packages.json` |
-| `kmods` | `SNAPSHOT` | `stats-kmods.json` |
+| Release | Files |
+|---|---|
+| `SNAPSHOT` | `stats-firmware.json`, `stats-packages.json`, `stats-kmods.json` |
+| any other, e.g. `openwrt-25.12` | `stats-firmware-openwrt-25.12.json`, … |
 
-`SERIES` is the only place a release is set. The page reads it back from the
-file, so moving a series to a new release is a one-line change there. Older
-entries stay in the file, and the chart starts fresh on the new release.
+SNAPSHOT keeps the names it always had, so its history carries on. A release
+added to the sync starts charting with its first snapshot; one dropped from it
+stops being recorded, and its file stays. `meta.json` names each release's
+files, which is how the page finds them. Entries are tagged with their release
+and a chart draws only its own.
 
 - One entry per UTC day. Every run replaces today's, so a day's point is the
   last snapshot taken that day.
 - A series with no rows is skipped rather than recorded as zero, and the script
-  exits 1 so cron reports it.
+  exits 1 so cron reports it. So does a snapshot with no jobs at all.
 - The stats files and `data/` are server data and are gitignored. `data/` is
   rebuilt every hour, but the chart history lives only in the stats files —
   back them up if it matters, because a daemon database reset doesn't touch
@@ -173,11 +185,11 @@ claude mcp add openwrt-rebuilder -- /path/to/mcp_server.py --source https://<sit
 
 | Tool | What it gives |
 |---|---|
-| `overview` | snapshot time and staleness, build queue, pending targets, counts and reproducible % per kind |
+| `overview` | snapshot time and staleness, build queue, and per release: pending targets, counts and reproducible % per kind |
 | `list_targets` | targets with build status, rebuild time and pending state; optional per-kind counts |
 | `find_issues` | BAD/FAIL artifacts (any statuses on request), totals per target, links; paged |
 | `target_details` | one target's counts and its BAD/FAIL artifacts |
-| `trends` | daily counts from the stats files, last day-over-day change, regression flag |
+| `trends` | one release's daily counts from the stats files (default SNAPSHOT), last day-over-day change, regression flag |
 | `get_build_log` | the end of a rebuild's log, to see why it failed |
 | `get_diffoscope` | how a BAD artifact differs from the published one |
 

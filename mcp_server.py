@@ -34,7 +34,6 @@ PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 KINDS = ("firmware", "packages", "kmods")
 EAGER = {"firmware", "packages"}
 STATUSES = ("BAD", "FAIL", "UNKWN", "GOOD")
-STATS_FILES = {k: f"stats-{k}.json" for k in KINDS}
 # Kept in step with SNAPSHOT_INTERVAL_MIN in app.js.
 STALE_AFTER = datetime.timedelta(hours=2)
 FETCH_TIMEOUT = 60
@@ -189,16 +188,24 @@ def tool_overview(snap, args):
     age = None
     if generated:
         age = datetime.datetime.now(datetime.timezone.utc) - datetime.datetime.fromisoformat(generated)
-    jobs = snap.sources()
+    all_jobs = snap.sources()
+    releases = meta.get("releases") or sorted({j.get("release") for j in all_jobs if j.get("release")})
+    per_release = {}
+    for release in releases:
+        jobs = [j for j in all_jobs if j.get("release") == release]
+        per_release[release] = {
+            "targets": len(jobs),
+            "targets_pending_rebuild": sum(1 for j in jobs if j.get("pending")),
+            "target_builds": tally(jobs),
+            "artifacts": {kind: tally(snap.rows(kind, release)) for kind in KINDS},
+        }
     return {
         "snapshot_taken": generated,
         "snapshot_age_minutes": None if age is None else int(age.total_seconds() // 60),
         "stale": age is not None and age > STALE_AFTER,
+        # The daemon's dashboard has no per-release scope: all releases together.
         "build_queue": (meta.get("dashboard") or {}).get("jobs"),
-        "targets": len(jobs),
-        "targets_pending_rebuild": sum(1 for j in jobs if j.get("pending")),
-        "target_builds": tally(jobs),
-        "artifacts": {kind: tally(snap.rows(kind)) for kind in KINDS},
+        "releases": per_release,
         "statuses": "GOOD reproduced; BAD rebuilt but differs; FAIL rebuild ran without a verdict "
                     "(build error); UNKWN not rebuilt yet",
     }
@@ -270,13 +277,21 @@ def tool_target_details(snap, args):
 
 def tool_trends(snap, args):
     days = max(2, min(int(args.get("days", 14)), 365))
-    out = {}
+    release = args.get("release") or "SNAPSHOT"
+    # meta.json names each release's stats files; an older snapshot without
+    # that only had SNAPSHOT's.
+    files = (snap.meta().get("stats") or {}).get(release)
+    if files is None and release == "SNAPSHOT":
+        files = {k: f"stats-{k}.json" for k in KINDS}
+    if files is None:
+        known = ", ".join(snap.meta().get("releases") or [])
+        raise ValueError(f"no stats for release {release!r}; known releases: {known}")
+    out = {"release": release}
     for kind in args.get("kinds") or list(KINDS):
-        stats = snap.get(STATS_FILES[kind])
+        stats = snap.get(files[kind]) if kind in files else None
         if not stats:
             out[kind] = None
             continue
-        release = stats.get("release")
         points = [p for p in stats.get("points", []) if not p.get("release") or p.get("release") == release]
         points = points[-days:]
         series = {"release": release, "points": points}
@@ -307,8 +322,9 @@ TOOLS = [
     {
         "name": "overview",
         "description": "Start here. When the snapshot was taken (and whether it is stale), the build "
-                       "queue, how many targets await a rebuild, and good/bad/fail/unknown counts with "
-                       "the reproducible percentage per artifact kind (firmware, packages, kmods).",
+                       "queue, and per release (SNAPSHOT is main, openwrt-25.12 the 25.12 branch "
+                       "snapshots): how many targets await a rebuild, and good/bad/fail/unknown counts "
+                       "with the reproducible percentage per artifact kind (firmware, packages, kmods).",
         "inputSchema": {"type": "object", "properties": {}},
         "fn": tool_overview,
     },
@@ -319,7 +335,7 @@ TOOLS = [
                        "pending a rebuild. Set with_counts for per-kind verdict counts (slower: reads "
                        "every kmods file).",
         "inputSchema": {"type": "object", "properties": {
-            "release": {"type": "string", "description": "e.g. SNAPSHOT"},
+            "release": {"type": "string", "description": "e.g. SNAPSHOT or openwrt-25.12"},
             "build_status": {"type": "array", "items": STATUS_ENUM},
             "pending_only": {"type": "boolean"},
             "with_counts": {"type": "boolean"},
@@ -356,9 +372,10 @@ TOOLS = [
     },
     {
         "name": "trends",
-        "description": "Daily verdict counts per kind for the last N days, the change between the last "
-                       "two days, and whether bad or fail went up (a regression).",
+        "description": "Daily verdict counts per kind of one release for the last N days, the change "
+                       "between the last two days, and whether bad or fail went up (a regression).",
         "inputSchema": {"type": "object", "properties": {
+            "release": {"type": "string", "default": "SNAPSHOT", "description": "e.g. openwrt-25.12"},
             "kinds": {"type": "array", "items": KIND_ENUM},
             "days": {"type": "integer", "default": 14},
         }},

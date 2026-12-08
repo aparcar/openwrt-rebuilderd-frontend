@@ -9,6 +9,11 @@
 // firmware, packages or kmods. The page has a tab per kind and shows it as
 // release -> target -> status, with the latest verdict of each artifact.
 //
+// Several releases are rebuilt side by side: SNAPSHOT (main) and the snapshots
+// of release branches ("openwrt-25.12", published as 25.12-SNAPSHOT). A switch
+// in the toolbar picks one; the overview, the tree and the chart all show that
+// release only, since mixing them would sum up two different package sets.
+//
 // The page never queries the daemon for its data: visitors' queries were what
 // overloaded it. snapshot.py fetches everything once an hour and writes it out
 // as static files under data/, which this reads; the header says when the
@@ -40,13 +45,13 @@ const SNAPSHOT_INTERVAL_MIN = 60;
 const DOWNLOADS_URL = 'https://downloads.openwrt.org';
 const REBUILDER_REPO = 'https://github.com/aparcar/openwrt-rebuilder';
 
-// Daily history written by snapshot.py, one file per dataset, served next to
-// this file. Which release each file tracks is set there (SERIES) and read back
-// from the file, so it isn't repeated here.
+// Daily history written by snapshot.py, one file per kind and release, served
+// next to this file. meta.json names each release's files (`stats`), so their
+// names aren't repeated here.
 const TRENDS = {
-  firmware: { file: 'stats-firmware.json', noun: 'firmware images' },
-  packages: { file: 'stats-packages.json', noun: 'packages' },
-  kmods: { file: 'stats-kmods.json', noun: 'kmods' },
+  firmware: { noun: 'firmware images' },
+  packages: { noun: 'packages' },
+  kmods: { noun: 'kmods' },
 };
 
 // One tab per component. `lazy` tabs list the targets and fetch a target's rows
@@ -95,6 +100,9 @@ function sortGroups(groups) {
 }
 
 let currentView = VIEWS[0].id;
+let currentRelease = '';        // release shown; '' until the snapshot says which exist
+let releases = [];              // every release in the snapshot, the default first
+let statsFiles = {};            // release -> kind -> stats file, from meta.json
 let allPkgs = [];               // eager tab: its rows, once loaded
 let sources = null;             // lazy tab: one job per target and release, once loaded
 const viewRows = new Map();     // eager tab id -> promise of its rows
@@ -167,6 +175,9 @@ function matches(pkg) {
   return [pkg.name, pkg.version, pkg.component, pkg.architecture]
     .some((f) => f && f.toLowerCase().includes(q));
 }
+
+// Only the selected release counts anywhere on the page.
+const inRelease = (item) => (item.release || '') === currentRelease;
 
 // What the tree shows: the search and the status filter together.
 function visible(pkg) {
@@ -327,14 +338,15 @@ function renderOverview() {
   if (viewConf().lazy) {
     // Counting a lazy tab's artifacts would mean loading all of them, which is
     // what it exists to avoid; its targets' builds are the cheap summary.
-    const c = tally(sources || []);
+    const jobs = releaseJobs();
+    const c = tally(jobs);
     first = {
       name: 'Target builds',
-      big: String((sources || []).length),
+      big: String(jobs.length),
       sub: `${c.GOOD} good · ${c.BAD} bad · ${c.FAIL} fail · ${c.UNKWN} not built yet`,
     };
   } else {
-    const c = tally(allPkgs);
+    const c = tally(releasePkgs());
     const total = c.GOOD + c.BAD + c.FAIL + c.UNKWN;
     first = {
       name: 'Reproducibility',
@@ -342,12 +354,15 @@ function renderOverview() {
       sub: `${c.GOOD} good · ${c.BAD} bad · ${c.FAIL} fail · ${c.UNKWN} unknown (${total})`,
     };
   }
-  if (pendingJobs.size) first.sub += ` · ${pendingJobs.size} targets awaiting rebuild`;
+  const pending = [...pendingJobs.values()].filter(inRelease).length;
+  if (pending) first.sub += ` · ${pending} targets awaiting rebuild`;
 
   const items = [
     first,
     {
-      name: 'Build queue',
+      // The daemon's dashboard has no per-release scope, so this one is not
+      // filtered: it is the queue of every release together.
+      name: releases.length > 1 ? 'Build queue (all releases)' : 'Build queue',
       big: String(queued),
       sub: `${j.running || 0} running · ${j.available || 0} available · ${j.pending || 0} pending`,
     },
@@ -608,20 +623,19 @@ function renderTrendTable(points) {
 
 // Each dataset has its own file, so a slow one can land after the reader has
 // switched away; it's dropped then rather than drawn under the wrong dataset.
-function renderTrend(view, stats) {
+function renderTrend(view, release, stats) {
   const section = document.getElementById('trend');
-  if (!section || view !== currentView) return;
+  if (!section || view !== currentView || release !== currentRelease) return;
   section.innerHTML = '';
   const conf = TRENDS[view];
-  // Only the release the file currently tracks: after a release bump the older
-  // entries stay in the file, but they're a different package set.
-  const release = stats && stats.release;
+  // Only entries of the release the file is for: older files carry entries of
+  // a release they tracked before, which are a different package set.
   const entries = ((stats && stats.points) || []).filter((e) => !e.release || e.release === release);
   const points = entries.map(trendPoint).filter((p) => p.total > 0 && !Number.isNaN(p.t));
   if (!conf || !points.length) { section.hidden = true; return; }
 
   section.appendChild(el('div', { class: 'trend-header' }, [
-    el('h2', { class: 'trend-title', text: `Results over time · ${release ? `${release} ` : ''}${conf.noun}` }),
+    el('h2', { class: 'trend-title', text: `Results over time · ${release ? `${releaseLabel(release)} ` : ''}${conf.noun}` }),
     el('span', {
       class: 'trend-sub',
       text: `recorded daily · ${points.length} day${points.length === 1 ? '' : 's'}`,
@@ -656,6 +670,10 @@ function releasePath(release) {
   const version = releaseArg(release);
   return version === 'SNAPSHOT' ? 'snapshots' : `releases/${version}`;
 }
+
+// How a release is named on the page: the version OpenWrt publishes it as,
+// "25.12-SNAPSHOT" rather than the git ref "openwrt-25.12".
+const releaseLabel = (release) => (release ? releaseArg(release) : '(no release)');
 
 function shellLines(...lines) {
   return lines.join(' \\\n    ');
@@ -731,7 +749,7 @@ function renderStatusGroups(pkgs) {
 function renderSuite(release, i, counts) {
   const suite = el('details', { class: 'suite', id: `release-${release}` });
   if (i === 0 || search) suite.setAttribute('open', '');
-  suite.appendChild(el('summary', { class: 'suite-header' }, [el('h2', { class: 'suite-title', text: release }), counts]));
+  suite.appendChild(el('summary', { class: 'suite-header' }, [el('h2', { class: 'suite-title', text: releaseLabel(release) }), counts]));
   return suite;
 }
 
@@ -744,6 +762,10 @@ function renderTargetBody(target, release, pkgs) {
   return body;
 }
 
+// The current tab's rows and jobs, of the selected release.
+const releasePkgs = () => allPkgs.filter(inRelease);
+const releaseJobs = () => (sources || []).filter(inRelease);
+
 function render() {
   rebuiltSlots = []; // the tree they were in is about to be replaced
   if (viewConf().lazy) renderLazy();
@@ -755,17 +777,18 @@ function renderEager() {
   const count = document.getElementById('search-count');
   content.innerHTML = '';
 
-  const shown = allPkgs.filter(visible);
+  const pkgs = releasePkgs();
+  const shown = pkgs.filter(visible);
   count.textContent = search || filtering()
-    ? `${shown.length} of ${allPkgs.length}` : `${allPkgs.length} results`;
+    ? `${shown.length} of ${pkgs.length}` : `${pkgs.length} results`;
 
   if (!shown.length) {
     const why = search ? `No matches for "${search}".` : 'Nothing with the selected statuses.';
-    content.appendChild(el('p', { class: 'loading', text: allPkgs.length ? why : 'No results yet.' }));
+    content.appendChild(el('p', { class: 'loading', text: pkgs.length ? why : 'No results yet.' }));
     return;
   }
 
-  groupBy(shown, (p) => p.release || '(no release)').forEach(([release, relPkgs], i) => {
+  groupBy(shown, (p) => p.release || '').forEach(([release, relPkgs], i) => {
     const suite = renderSuite(release, i, countBar(tally(relPkgs), 'suite-counts'));
     const body = el('div', { class: 'suite-body' });
     for (const [target, targetPkgs] of sortGroups(groupBy(relPkgs, (p) => p.architecture || '(none)'))) {
@@ -792,7 +815,7 @@ function renderEager() {
 // are in — and the count says how many were actually searched.
 function lazyListed(view) {
   const q = search.toLowerCase();
-  return (sources || []).filter((job) => {
+  return releaseJobs().filter((job) => {
     const rows = loadedTargets.get(targetKey(view, job));
     if (rows) return rows.some(visible);
     return !search || job.name.toLowerCase().includes(q);
@@ -800,7 +823,7 @@ function lazyListed(view) {
 }
 
 function renderLazyCount(view) {
-  const jobs = sources || [];
+  const jobs = releaseJobs();
   const loaded = jobs.filter((job) => loadedTargets.has(targetKey(view, job))).length;
   document.getElementById('search-count').textContent = search || filtering()
     ? `${lazyListed(view).length} of ${jobs.length} targets (${loaded} loaded and filtered)`
@@ -816,11 +839,11 @@ function renderLazy() {
 
   if (!listed.length) {
     const why = search ? `No matches for "${search}".` : 'Nothing with the selected statuses.';
-    content.appendChild(el('p', { class: 'loading', text: (sources || []).length ? why : 'No targets yet.' }));
+    content.appendChild(el('p', { class: 'loading', text: releaseJobs().length ? why : 'No targets yet.' }));
     return;
   }
 
-  groupBy(listed, (job) => job.release || '(no release)').forEach(([release, relJobs], i) => {
+  groupBy(listed, (job) => job.release || '').forEach(([release, relJobs], i) => {
     const suite = renderSuite(release, i, el('div', { class: 'suite-counts' }, [
       el('span', { class: 'count', text: `${relJobs.length} targets` }),
     ]));
@@ -884,6 +907,8 @@ function readState() {
   const params = new URLSearchParams(location.search);
   const view = params.get('view');
   currentView = VIEWS.some((v) => v.id === view) ? view : VIEWS[0].id;
+  // Checked against the snapshot's releases once those are in (pickRelease).
+  currentRelease = (params.get('release') || '').trim() || releases[0] || '';
   const s = params.get('sort');
   if (SORTS.some((o) => o.id === s)) sort = s;
   // ?status=bad,fail — unknown names are ignored, and an empty result falls
@@ -900,6 +925,7 @@ function readState() {
 function writeState({ push = false } = {}) {
   const params = new URLSearchParams();
   if (currentView !== VIEWS[0].id) params.set('view', currentView);
+  if (currentRelease && currentRelease !== releases[0]) params.set('release', currentRelease);
   if (sort !== SORTS[0].id) params.set('sort', sort);
   if (filtering()) params.set('status', STATUS_ORDER.filter((s) => shownStatuses.has(s)).map((s) => STATUS_LABEL[s]).join(','));
   if (search) params.set('q', search);
@@ -911,13 +937,17 @@ function writeState({ push = false } = {}) {
 
 function onPopState() {
   const prev = currentView;
+  const prevRelease = currentRelease;
   readState();
+  if (releases.length) pickRelease();
   const input = document.getElementById('search');
   if (input) input.value = search;
   renderViewButtons();
+  renderReleaseButtons();
   renderSortButtons();
   renderStatusButtons();
   if (currentView !== prev) showView();
+  else if (currentRelease !== prevRelease) showRelease();
   else if (viewReady) render();
 }
 
@@ -940,6 +970,65 @@ function renderViewButtons() {
     });
     group.appendChild(btn);
   }
+}
+
+// The release switch. Hidden while there is only one release to show.
+function renderReleaseButtons() {
+  const group = document.getElementById('release-buttons');
+  if (!group) return;
+  group.innerHTML = '';
+  group.hidden = releases.length < 2;
+  for (const r of releases) {
+    const btn = el('button', {
+      class: `distro-btn${r === currentRelease ? ' active' : ''}`,
+      type: 'button',
+      text: releaseLabel(r),
+      title: r === releaseLabel(r) ? null : `rebuilderd release ${r}`,
+    });
+    btn.addEventListener('click', () => {
+      if (currentRelease === r) return;
+      currentRelease = r;
+      writeState({ push: true });
+      renderReleaseButtons();
+      showRelease();
+    });
+    group.appendChild(btn);
+  }
+}
+
+// Every tab already holds all releases, so switching is a redraw, no fetch;
+// only the chart is a file of its own.
+function showRelease() {
+  showTrend();
+  if (!viewReady) return;
+  renderOverview();
+  render();
+  loadBuilds().catch((err) => console.error(err));
+}
+
+// The releases come from meta.json, already in the order to list them, or else
+// from the jobs. A release in the URL that the snapshot doesn't have (one no
+// longer rebuilt, say) falls back to the default.
+function setReleases(meta, jobs) {
+  const fromJobs = [...new Set((jobs || []).map((j) => j.release || ''))].sort();
+  releases = (meta && meta.releases && meta.releases.length) ? meta.releases : fromJobs;
+  statsFiles = (meta && meta.stats) || {};
+  pickRelease();
+  renderReleaseButtons();
+}
+
+function pickRelease() {
+  if (!releases.includes(currentRelease)) currentRelease = releases[0] || '';
+}
+
+// The chart of the current tab and release, if snapshot.py has recorded one.
+function showTrend() {
+  const section = document.getElementById('trend');
+  if (section) section.hidden = true;
+  const view = currentView;
+  const release = currentRelease;
+  const file = TRENDS[view] && (statsFiles[release] || {})[view];
+  if (file) loadTrendStats(file).then((s) => renderTrend(view, release, s));
 }
 
 // One latching toggle per verdict, all on by default. Turning the last one off
@@ -1003,8 +1092,8 @@ function showView() {
   const trendSection = document.getElementById('trend');
   if (trendSection) trendSection.hidden = true;
   const view = currentView;
-  const trend = TRENDS[view];
-  if (trend) loadTrendStats(trend.file).then((s) => renderTrend(view, s));
+  // The chart's file depends on the release, which meta.json lists.
+  metaLoad.then(() => { if (view === currentView && releases.length) showTrend(); });
 
   const conf = viewConf();
   viewReady = false;
@@ -1017,11 +1106,18 @@ function showView() {
   // lazy one can't do without them.
   const jobs = loadSources();
   const data = conf.lazy ? jobs : loadViewRows(view);
-  Promise.all([data, metaLoad, jobs.catch((err) => console.error(err))]).then(([d, meta]) => {
+  Promise.all([data, metaLoad, jobs.catch((err) => console.error(err))]).then(([d, meta, js]) => {
     if (view !== currentView) return;
     if (conf.lazy) sources = d;
     else allPkgs = d;
     dashboard = meta && meta.dashboard;
+    if (!releases.length) {
+      // The first time in: now the releases are known, and so is the default
+      // one the URL leaves out.
+      setReleases(meta, js || (conf.lazy ? d : allPkgs));
+      writeState();
+      showTrend();
+    }
     viewReady = true;
     renderOverview();
     render();
@@ -1073,6 +1169,7 @@ function load() {
 function main() {
   readState();
   renderViewButtons();
+  renderReleaseButtons();
   renderSortButtons();
   renderStatusButtons();
   const input = document.getElementById('search');
